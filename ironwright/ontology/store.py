@@ -154,12 +154,15 @@ class OntologyStore:
             out.setdefault((t, i), []).append((system, column, key))
         return out
 
+    def keys_of(self, type_: str, id_: str) -> list[tuple[str, str, str]]:
+        return self.con.execute(
+            "select x.system, b.key_column, x.source_key from crosswalk x join built_keys b "
+            "on b.type = x.type and b.system = x.system where x.type = ? and x.id = ?", [type_, id_]).fetchall()
+
     def record_edit(self, type_: str, id_: str, actor: str, action_run: str, props: dict[str, Any]) -> None:
         """Kept outside what reset() clears, with all it takes to find the object again after
         its type, and so its id, has changed."""
-        keys = self.con.execute(
-            "select x.system, b.key_column, x.source_key from crosswalk x join built_keys b "
-            "on b.type = x.type and b.system = x.system where x.type = ? and x.id = ?", [type_, id_]).fetchall()
+        keys = self.keys_of(type_, id_)
         fields = {f for (raw,) in self.con.execute("select fields from built_keys where type = ?", [type_]).fetchall()
                   for f in json.loads(raw)}
         self.con.execute("insert into applied_edits select coalesce(max(seq), 0) + 1, ?, ?, ?, ?, ?, ? from applied_edits",

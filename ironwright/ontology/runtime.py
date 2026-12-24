@@ -126,6 +126,11 @@ class Ontology:
                 env[f"{base}_keys"] = self.keys(t, params[pname])
         return env
 
+    @staticmethod
+    def _target(adef: dict[str, Any], edit: dict[str, Any], params: dict[str, Any]) -> tuple[str, str]:
+        ptype = adef["params"][edit["object"]]
+        return (ptype["type"] if isinstance(ptype, dict) else ptype), params[edit["object"]]
+
     def masked(self, obj: dict[str, Any] | None, principal: str) -> dict[str, Any] | None:
         """Property-level masking: fields listed as sensitive are hidden unless policy allows
         read_sensitive on that object type for this principal."""
@@ -234,6 +239,13 @@ class Ontology:
                     sp.event("precondition_failed", check=pc["when"])
                     return finish("rejected", f"precondition failed: {pc.get('message', pc['when'])}",
                                   policy=decision.to_dict())
+
+            # A rebuild finds an edited object by the source keys its build recorded. A store built
+            # before builds recorded them would lose the edit at the next run, so it runs first.
+            if self.pack.is_tenant and not all(self.store.keys_of(*self._target(adef, ed, clean))
+                                               for ed in adef.get("edits", [])):
+                return finish("rejected", "run the pipeline once first: this object was built before I kept "
+                                          "what a run needs to hold on to a change", policy=decision.to_dict())
 
             if adef.get("requires_approval") and not approved_by:
                 sp.event("approval_required", roles=adef.get("approver_roles", []))

@@ -533,6 +533,21 @@ def test_an_applied_action_outlives_a_build_that_died_halfway(client, ws):
     assert [o["status"] for o in rows if o["_title"] == claim["_title"]] == ["closed"]
 
 
+def test_a_store_from_an_older_build_asks_for_a_run_before_it_takes_an_action(client, ws):
+    draft = authored(client, ws, requires_approval=False)
+    claim = a_claim(client, ws)
+    store = OntologyStore(workspaces_tenant.load_workspace(ws["org_id"], SLUG).paths.ontology_db)
+    store.con.execute("delete from built_keys")
+    store.con.close()
+    got = request(client, ws, draft["name"], claim)
+    assert got["status"] == "rejected" and "run the pipeline once" in got["reason"], got
+    assert a_claim(client, ws)["status"] == "open"
+    start(client, ws, "run")
+    assert request(client, ws, draft["name"], claim)["status"] == "applied"
+    start(client, ws, "run")
+    assert a_claim(client, ws)["status"] == "closed"
+
+
 def test_a_property_someone_dropped_does_not_come_back_with_an_edit(client, ws):
     draft = authored(client, ws, requires_approval=False)
     note = authored(client, ws, template="add_note", values=None, requires_approval=False)
