@@ -16,9 +16,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from ..config import setting
-from . import db, service
+from . import db, quotas, service
 
-DOMAIN = "visitors.invalid"  # .invalid never resolves, and clean_email never hands it out
+DOMAIN = quotas.VISITOR_DOMAIN  # .invalid never resolves, and clean_email refuses it
 ORG_NAME = "Ironwright demo"
 _SLUG = re.compile(r"[a-z][a-z0-9-]{2,39}")
 

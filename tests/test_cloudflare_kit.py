@@ -227,3 +227,56 @@ def test_the_container_dies_with_the_worker_too(tmp_path):
 def test_a_disk_with_the_packs_does_not_build_them_again(tmp_path):
     _, _, calls, _ = _run_start(tmp_path, api_life=1, worker_life=30, built=True)
     assert "run" not in calls
+
+
+def test_the_packs_are_built_before_anything_is_served(tmp_path):
+    """A read while a pack is being built takes its store away from the build."""
+    _, _, calls, _ = _run_start(tmp_path, api_life=1, worker_life=30)
+    assert calls[0] == "run", calls
+
+
+# Each process takes a second to finish what it is doing, the way a persist or a job does.
+DRAINING = """#!/usr/bin/env bash
+case "$1" in
+  run) exit 0 ;;
+esac
+trap 'echo "$1 asked" >> "$IW_LOG"; sleep 1; echo "$1 drained" >> "$IW_LOG"; exit 0' TERM
+echo "$1 up" >> "$IW_LOG"
+while true; do sleep 0.1; done
+"""
+
+
+def test_a_container_told_to_stop_lets_both_processes_finish(tmp_path):
+    """Cloudflare sends SIGTERM on every sleep and every rollout."""
+    import os
+    import signal
+    import time
+
+    stub = tmp_path / "ironwright"
+    stub.write_text(DRAINING)
+    stub.chmod(0o755)
+    log = tmp_path / "calls.log"
+    log.touch()
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "IRONWRIGHT_DATA": str(tmp_path), "IW_LOG": str(log)}
+    proc = subprocess.Popen([_bash5(), "-c", _start_script()], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 20
+        while log.read_text().count(" up") < 2:
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=20) == 0
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    said = log.read_text().splitlines()
+    assert sorted(said) == ["serve-platform asked", "serve-platform drained", "serve-platform up",
+                            "worker asked", "worker drained", "worker up"]
+
+
+def test_the_settings_the_docs_offer_reach_the_container():
+    src = _index()
+    for name in ("IRONWRIGHT_KILL_SWITCH", "IRONWRIGHT_LLM", "IRONWRIGHT_LLM_MODEL", "IRONWRIGHT_WORKERS",
+                 "OTEL_EXPORTER_OTLP_ENDPOINT"):
+        assert f'"{name}"' in src, f"{name} is set on the Worker but never reaches the container"

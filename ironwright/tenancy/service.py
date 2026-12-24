@@ -113,6 +113,8 @@ def clean_email(email: str) -> str:
     local, at, domain = email.partition("@")
     if not (at and local and domain) or len(email) > 320:
         raise Invalid("that does not look like an email address")
+    if domain == "invalid" or domain.endswith(".invalid"):  # demo visitors live there, and they get swept
+        raise Invalid("that address cannot receive mail, so it cannot have an account")
     return email
 
 

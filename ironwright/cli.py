@@ -41,9 +41,12 @@ def _load(pack, name: str) -> Any:
 
 
 def stage_generate(pack, tracer, args) -> None:
+    from .lake import clear_hosted_demo
+
     if pack.paths.root.exists():
         shutil.rmtree(pack.paths.root)
     pack.paths.ensure()
+    clear_hosted_demo(pack)
     with tracer.span("generate.legacy", pack=pack.name):
         gen = pack.generator()
         gt = gen.generate(pack.paths.legacy, seed=args.seed) if args.seed is not None else gen.generate(pack.paths.legacy)

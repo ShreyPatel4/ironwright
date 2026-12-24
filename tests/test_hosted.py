@@ -496,3 +496,36 @@ def test_the_image_gets_the_postgres_driver_from_the_lock():
 def test_the_ci_smoke_runs_with_the_door_closed():
     ci = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())
     assert "IRONWRIGHT_DEV_OPEN" not in (ci["jobs"]["hosted-smoke"].get("env") or {})
+
+
+def test_a_demo_pack_built_again_on_a_fresh_disk_does_not_pile_up(tmp_path, monkeypatch):
+    """The hosted lake and its catalog outlive the disk. Bronze appends, so each restart used
+    to add one more copy of every row."""
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    from ironwright import lake
+    from ironwright.cli import stage_generate, stage_migrate
+    from ironwright.packs import load_pack
+    from ironwright.tracing import Tracer
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    monkeypatch.setattr(lake, "lake_location", lambda pack: lake.LakeLocation(
+        f"demo/{pack.name}", f"sqlite:///{kept / 'catalog.db'}", f"file://{kept / pack.name}"))
+    other = SqlCatalog("tenant/a/b", uri=f"sqlite:///{kept / 'catalog.db'}", warehouse=f"file://{kept / 't'}")
+    args = type("Args", (), {"seed": None})
+    rows = []
+    for boot in range(2):
+        monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path / f"disk{boot}"))
+        pack = load_pack("supply_chain")
+        stage_generate(pack, Tracer(None), args)
+        stage_migrate(pack, Tracer(None), args)
+        house = lake.Lakehouse(pack)
+        rows.append({t: house.read(t).num_rows for t in house.tables()})
+        if boot == 0:
+            import pyarrow as pa
+
+            other.create_namespace_if_not_exists("bronze")
+            other.create_table("bronze.mine", schema=pa.schema([("x", pa.int64())]))
+    assert rows[0] == rows[1] and rows[0]
+    assert other.list_tables("bronze") == [("bronze", "mine")], "a tenant's tables share the database"

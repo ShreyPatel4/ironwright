@@ -214,3 +214,20 @@ def test_nobody_can_sign_up_into_the_demo_slug(monkeypatch):
     assert squat["org_slug"] != "ironwright-demo"
     seat = c.post("/auth/demo").json()
     assert seat["org_slug"] == "ironwright-demo" and seat["org_id"] != squat["org_id"]
+
+
+def test_visitors_take_nobody_s_seat(monkeypatch):
+    seeded = service.signup("demo-owner@example.com", PASSWORD, "Ironwright Demo", time.time())
+    monkeypatch.setenv("IRONWRIGHT_DEMO_ORG", seeded["org_slug"])
+    c = _client()
+    for _ in range(6):
+        assert c.post("/auth/demo").status_code == 200
+    r = c.post(f"/orgs/{seeded['org_slug']}/invites", json={"email": "real@example.com", "role": "member"},
+               headers={"authorization": f"Bearer {seeded['token']}"})
+    assert r.status_code == 201, r.text
+
+
+@pytest.mark.parametrize("email", ["real@visitors.invalid", "real@x.invalid"])
+def test_nobody_signs_up_where_the_visitors_live(email):
+    """The sweep deletes expired visitors by that domain, so a real account there would go too."""
+    assert _client().post("/auth/signup", json={**SIGNUP, "email": email}).status_code == 422

@@ -9,13 +9,21 @@ export const STARTING_RETRY_SECONDS = 5;
 
 // The container's command. The API and the job worker run in one instance, because they share
 // the data root (C1 keeps it on R2). If either exits, the container exits and the next request
-// starts both again. The demo packs are built from code on a fresh disk, after the API is up;
-// that build is not waited on, so its end never stops the container.
+// starts both again.
+//
+// The demo packs are built from code on a fresh disk, before anything is served. The visitor
+// who woke the container is waiting for exactly those, and a read while a pack is being built
+// takes its store away from the build. A build that fails or hangs does not keep customers out.
+//
+// On sleep and on a rollout the container gets SIGTERM. Both processes have work to finish: a
+// request being answered, a job, a persist. "kill 0" reaches this shell as well, so it stops
+// listening first, and then it waits for them.
 export const START = [
-  'trap "kill 0" TERM',
+  `trap 'trap "" TERM; kill 0; wait; exit 0' TERM`,
+  "(test -e \"$IRONWRIGHT_DATA/.demo-packs-built\" || (timeout 240 ironwright run --pack all && touch \"$IRONWRIGHT_DATA/.demo-packs-built\")) >/tmp/demo-packs.log 2>&1 &",
+  "wait $!",
   "ironwright worker & worker=$!",
   "ironwright serve-platform & api=$!",
-  "(test -e \"$IRONWRIGHT_DATA/.demo-packs-built\" || (ironwright run --pack all && touch \"$IRONWRIGHT_DATA/.demo-packs-built\")) >/tmp/demo-packs.log 2>&1 &",
   'wait -n "$worker" "$api"',
   "exit 1",
 ].join("\n");
