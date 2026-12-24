@@ -200,6 +200,31 @@ def test_a_token_dies_with_its_org(client):
     assert client.get("/workspaces", headers=bearer(t)).status_code == 401
 
 
+def test_a_token_dies_the_moment_a_delete_is_asked_for(client, monkeypatch):
+    """Hosted, the delete is a job that waits for a worker. A token used to go on working
+    until it ran, and could cancel it, with nobody left in the org to ask again."""
+    from ironwright.jobs.store import JobStore
+    from ironwright.jobs.worker import Worker
+    from ironwright.tenancy import service
+
+    monkeypatch.setenv("IRONWRIGHT_RUNS_WAIT", "0")
+    owner = signup(client)
+    t = make(client, owner, ["read", "run"])
+    gone = client.post(f"/orgs/{owner['org_slug']}/delete", headers=bearer(owner), json={"confirm": owner["org_slug"]})
+    assert gone.status_code == 202, gone.text
+    assert service.pending_deletions() == [owner["org_id"]]
+    assert client.get("/workspaces", headers=bearer(t)).status_code == 401
+    # One made in the same moment is no better.
+    late = tokens.create(owner["org_id"], "late", ["read", "run"], "user:x", auth._now())
+    assert client.get("/jobs", headers=bearer(late)).status_code == 401
+    jobs = JobStore()
+    (job,) = [j for j in jobs.list(owner["org_id"]) if j["kind"] == "org_delete"]
+    assert jobs.cancel(owner["org_id"], job["id"]) == "queued"
+    while Worker(jobs).run_once():
+        pass
+    assert service.pending_deletions() == []
+
+
 # ----- each write scope doing its job on a workspace the org owns
 
 @pytest.fixture()
@@ -234,14 +259,14 @@ def test_run_queues_a_job_under_the_token(client, claims):
 
 def test_ask_gets_a_real_answer_spoken_as_the_token(client, claims):
     t = make(client, claims, ["ask"])
-    r = client.post("/workspaces/claims/ask", headers=bearer(t), json={"question": "how many claims are there"})
+    r = client.post("/workspaces/claims/ask", headers=bearer(t), json={"question": "Get one claim by its id for claim C-1005"})
     assert r.status_code == 200, r.text
-    assert r.json()["principal"] == f"service:{t['id']}" and r.json()["status"] in ("answered", "refused")
+    assert r.json()["principal"] == f"service:{t['id']}" and r.json()["status"] == "answered", r.text
 
 
 def test_act_request_passes_the_gate_and_reaches_the_handler(client, claims):
-    """Tenant workspaces have no governed action route yet, so the handler answers that
-    in its own words. What this proves is that the scope and the gate let it through."""
+    """No action is accepted here, so the handler says that in its own words. What a token's
+    request comes to is in test_tenant_actions.py."""
     t = make(client, claims, ["act:request"])
     r = client.post("/workspaces/claims/actions/close_claim", headers=bearer(t), json={"params": {}})
     assert r.json()["detail"] not in (SCOPE_REFUSAL, NOT_FOUND)

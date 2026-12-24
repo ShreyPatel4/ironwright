@@ -150,7 +150,7 @@ These are real and I would rather say so.
 - **Signup enumeration is closed at the first answer, not the second.** A taken email gets the
   same answer as a new one, but its token gets a 401 on first use, so an attacker learns the truth
   with one more request. Any flow that hands out a session right away has this problem. Closing it
-  takes a mailed verification link, and the MVP has no mailer. The door limit keeps this to 10
+  takes answering every sign up with "check your email", which I have not built. The door limit keeps this to 10
   guesses a minute per address. The database writes on a new signup also take a few milliseconds
   that a taken email skips. The password hash dominates the time, and I do not hide the rest.
 - **A compromised worker can read every tenant.** The worker and the API share one env, one
@@ -158,9 +158,11 @@ These are real and I would rather say so.
   database or the object store. Fixing it means per-tenant credentials. A job records its org, so I
   can find out what happened afterwards, but nothing stops it.
   The worker also holds `IRONWRIGHT_SECRET_KEY`, so it can open every org's model key.
-- **`/workspaces/{name}/approvals/{seq}/decide` still takes `approved_by` from the body.** The gate
-  requires an admin session and refuses an agent, but the name it records is client text. The fix
-  is in `platform_api.py`, outside this slice.
+- **On a demo pack, `/workspaces/{name}/approvals/{seq}/decide` takes `approved_by` from the body.** Only the
+  dev org can write there. On a customer workspace the session decides, and nobody approves what they or
+  their own API token asked for.
+- **A removed admin's API tokens keep working.** They belong to the org, not to the person. Another admin has
+  to revoke them.
 - **Escalation checks an org role, not the owning role.** Any admin may decide, and that includes
   deciding their own escalation. The record names who did it, so this is visible, not blocked. Org
   roles and a workspace's business roles are not mapped to each other yet.

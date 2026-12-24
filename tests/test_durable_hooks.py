@@ -151,6 +151,21 @@ def test_an_unreachable_store_is_a_503_and_never_an_empty_org(hosted, monkeypatc
     assert len(manifest(hosted, who["org_id"])["files"]) > 0
 
 
+def test_a_store_that_cannot_be_read_still_lets_people_sign_out(hosted, monkeypatch):
+    with client() as c:
+        ann = signup(c)
+        upload(c, ann)
+        restart(hosted)
+        monkeypatch.setattr(durable, "ensure_hydrated", _cannot)
+        assert c.get("/uploads", headers=bearer(ann)).status_code == 503
+        assert c.get("/auth/me", headers=bearer(ann)).status_code == 200
+        assert c.post(f"/orgs/{ann['org_slug']}/switch", headers=bearer(ann)).status_code == 200
+
+
+def _cannot(org_id: str) -> None:
+    raise durable.DurableError("broken")
+
+
 def test_a_failed_persist_is_logged_and_the_request_still_answers(hosted, monkeypatch, caplog):
     def down(*_a, **_k):
         raise OSError("bucket gone")

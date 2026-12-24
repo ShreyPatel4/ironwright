@@ -72,6 +72,10 @@ def test_one_ipv6_customer_is_one_bucket(monkeypatch):
     assert clientip.bucket(_scope("::ffff:198.51.100.7")) == "198.51.100.7"
 
 
+def test_ipv4_on_a_dual_stack_socket_is_not_one_bucket():
+    assert clientip.bucket(_scope(peer="::ffff:198.51.100.7")) == "198.51.100.7"
+
+
 @pytest.mark.parametrize("name", ["X-Forwarded-For", "forwarded", "x real ip", "x-real-ip,cf-connecting-ip"])
 def test_a_header_clients_can_write_stops_the_start(monkeypatch, name):
     monkeypatch.setenv("IRONWRIGHT_CLIENT_IP_HEADER", name)

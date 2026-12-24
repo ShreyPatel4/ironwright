@@ -22,7 +22,8 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 from pyiceberg.catalog.sql import SqlCatalog
-from pyiceberg.exceptions import NoSuchTableError
+from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchTableError
+from sqlalchemy.exc import DBAPIError
 
 from . import config, sqlguard
 from .legacy import read_source, read_upload_with_records
@@ -116,6 +117,19 @@ class Lakehouse:
     def __init__(self, pack: Pack):
         self.pack = pack
         p = pack.paths.ensure().lake
+        # The catalog makes its tables and namespaces with a look first and then a write. Two
+        # first opens at once, in this process or in the worker, can both see nothing there,
+        # and one loses. When it looks again they exist.
+        for attempt in range(10):
+            try:
+                self._open(pack, p)
+                break
+            except (DBAPIError, NamespaceAlreadyExistsError):
+                if attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+
+    def _open(self, pack: Pack, p: Path) -> None:
         loc = lake_location(pack)
         if loc is None:
             (p / "warehouse").mkdir(parents=True, exist_ok=True)

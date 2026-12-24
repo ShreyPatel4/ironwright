@@ -126,11 +126,13 @@ class Tab:
                      if r.status >= 400 else None)
         self.page.on("request", lambda r: self.urls.append(r.url))
         if session:
-            # Once per tab: re-seeding on every load would undo a sign out and loop a 401 reload.
-            self.context.add_init_script(
-                "try { if (!sessionStorage.getItem('qa.seeded')) { sessionStorage.setItem('qa.seeded', '1');"
-                " localStorage.setItem('iw.session', " + json.dumps(json.dumps(session)) + ");"
-                + (" localStorage.setItem('iw.onboarded', '1');" if onboarded else "") + " } } catch (e) {}")
+            # The session is the httpOnly cookie a sign in sets.
+            self.context.add_cookies([{"name": "iw_session", "value": session["token"], "url": BASE + "/",
+                                       "httpOnly": True, "secure": True, "sameSite": "Lax"}])
+            if onboarded:  # once per tab, so a sign out can still clear it
+                self.context.add_init_script(
+                    "try { if (!sessionStorage.getItem('qa.seeded')) { sessionStorage.setItem('qa.seeded', '1');"
+                    " localStorage.setItem('iw.onboarded', '1'); } } catch (e) {}")
 
     def shot(self, name: str) -> str:
         path = SHOTS / f"{name}.png"
@@ -443,7 +445,6 @@ def test_back_forward_reload_and_deep_links(browser, tenant):
          if page.locator("h2").count() else None)
     tab.close()
     fresh = Tab(browser, session=tenant["session"])
-    fresh.context.clear_cookies()
     fresh.page.goto(f"{BASE}/console/#ask")
     fresh.quiet()
     note("nav", "deep link /console/#ask in a new tab", heading=fresh.page.locator("h2").first.inner_text()
@@ -516,14 +517,14 @@ def test_sessions(browser):
     assert status == 401
     a.close()
 
-    # a second device logs the first one out
+    # a second device, and a session the server does not know
     _, first = call("POST", "/auth/login", {"email": s["email"], "password": PASSWORD})
     _, second = call("POST", "/auth/login", {"email": s["email"], "password": PASSWORD})
     note("session", "first device after a second sign in", status=call("GET", "/auth/me", token=first["token"])[0])
     dead = Tab(browser, session={**second, "token": "expired-or-garbage"})
     dead.page.goto(f"{BASE}/console/")
     dead.quiet(1200)
-    note("session", "expired token in storage", at_door=dead.page.get_by_role("button", name="Enter the console").count() > 0,
+    note("session", "expired token in the cookie", at_door=dead.page.get_by_role("button", name="Enter the console").count() > 0,
          screen=dead.screen_errors(), shot=dead.shot("s-expired"))
     leaked = [u for u in dead.urls + a.urls if second["token"] in u or "token=" in u]
     assert not leaked, leaked

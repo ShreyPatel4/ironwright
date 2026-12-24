@@ -10,7 +10,11 @@ Scopes map to routes and deny by default:
   read          every GET outside /auth and /orgs, and the two POSTs that only read
   ask           Ask, and replaying an Ask
   run           a pipeline run, a job, and cancelling a job
-  act:request   asking for a governed action; the policy engine and a human decide
+  act:request   asking for a governed action; the policy engine and a human decide. The rule
+                an accepted action gets permits people, so a token is denied until the
+                workspace's own policy permits service:* or service:<id>. An action that
+                needs no approval is refused to a token, and whoever made the token cannot
+                approve what it asked for.
 """
 from __future__ import annotations
 
@@ -98,10 +102,21 @@ def revoke(org_id: str, token_id: str, actor: str, now: float) -> bool:
         return True
 
 
+def behind(org_id: str, principal: str) -> tuple[str, bool] | None:
+    """For a service principal: who made the token, and whether it still works."""
+    with store.engine().connect() as con:
+        row = con.execute(sa.select(_t.c.created_by, _t.c.revoked_at).where(
+            _t.c.id == principal.removeprefix("service:"), _t.c.org_id == org_id)).first()
+    return (row[0], row[1] is None) if row else None
+
+
 def resolve(raw: str, now: float) -> tuple[Ctx, frozenset[str]] | None:
+    from ..tenancy.service import org_lifecycle  # it imports this package
+
     with store.engine().begin() as con:
         row = con.execute(sa.select(_t, db.orgs.c.slug).join(db.orgs, db.orgs.c.id == _t.c.org_id)
-                          .where(_t.c.token_hash == _hash(raw), _t.c.revoked_at.is_(None))).mappings().first()
+                          .where(_t.c.token_hash == _hash(raw), _t.c.revoked_at.is_(None),
+                                 _t.c.org_id.not_in(sa.select(org_lifecycle.c.org_id)))).mappings().first()
         if row is None:
             return None
         if row["last_used"] is None or now - row["last_used"] >= TOUCH_SECONDS:

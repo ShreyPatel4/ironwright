@@ -42,6 +42,7 @@ SESSION_COOKIE = cookies.SESSION_COOKIE
 MFA_SETUP_ROUTES = frozenset({"/auth/me", "/auth/logout", "/auth/mfa/status", "/auth/mfa/enrol",
                               "/auth/mfa/confirm", "/auth/sessions", "/auth/sessions/{session_id}",
                               "/auth/sessions/revoke-all", "/orgs/{slug}/switch"})
+MFA_FIRST = "your org requires two-step sign in. Set it up in Settings, Security"
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 _now = time.time
@@ -126,8 +127,12 @@ def ctx(request: Request) -> Ctx:
             and not cookies.csrf_ok(token, request.headers.get(cookies.CSRF_HEADER)):
         raise HTTPException(403, "this request needs the X-CSRF-Token header; reload the page and try again")
     if template not in MFA_SETUP_ROUTES and service.mfa_setup_required(found):
-        raise HTTPException(403, "your org requires two-step sign in. Set it up in Settings, Security")
+        raise HTTPException(403, MFA_FIRST)
     request.state.ctx = found
+    # An account route reads no tenant file. If one org's snapshot cannot be read, its people
+    # still have to be able to sign out, or switch to an org that works.
+    if template and (template.startswith("/auth/") or template == "/orgs/{slug}/switch"):
+        return found
     durable.hydrate_for(request, found.org_id)  # a fresh disk gets this org back first
     return found
 

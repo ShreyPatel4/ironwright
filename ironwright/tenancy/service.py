@@ -882,13 +882,19 @@ def mark_deleting(org_id: str, principal: str, now: float) -> bool:
         ids = con.execute(sa.select(db.memberships.c.user_id).where(db.memberships.c.org_id == org_id)).scalars().all()
         con.execute(org_lifecycle.insert().values(org_id=org_id, state="deleting", requested_by=principal,
                                                   requested_at=now, member_ids=json.dumps(sorted(ids))))
-        for table in (db.sessions, db.invites, db.memberships):
+        # Every way in, API tokens included: they need no membership, so they would go on
+        # working until the job reached the rows.
+        for table in (db.sessions, db.invites, db.memberships, sec.api_tokens, sec.mfa_tickets):
             con.execute(table.delete().where(table.c.org_id == org_id))
         con.execute(jobs.update().where(jobs.c.org_id == org_id, jobs.c.state == "queued")
                     .values(state="cancelled", finished_at=_now()))
         running = sa.select(jobs.c.id).where(jobs.c.org_id == org_id, jobs.c.state == "running")
         con.execute(job_runtime.update().where(job_runtime.c.job_id.in_(running)).values(cancel_requested=True))
     return True
+
+
+def is_deleting(con: Connection, org_id: str) -> bool:
+    return con.execute(sa.select(org_lifecycle.c.org_id).where(org_lifecycle.c.org_id == org_id)).first() is not None
 
 
 def enqueue_deletion(org_id: str, principal: str, store: Any) -> str:
@@ -1026,12 +1032,14 @@ def _requiring_orgs(con: Connection, user_id: str) -> list[str]:
             if con.execute(sa.select(o.c.require_mfa).where(o.c.org_id == org["id"])).scalar()]
 
 
-def mfa_setup_required(ctx: Ctx) -> bool:
-    """The org asks for two-step sign in and this user has not set it up."""
+def mfa_setup_required(ctx: Ctx, slug: str | None = None) -> bool:
+    """The org asks for two-step sign in and this user has not set it up. A slug asks about
+    that org and not the session's: /orgs/{slug} routes serve any org the user is in."""
+    o = sec.org_security
+    which = sa.select(o.c.require_mfa).where(o.c.org_id == ctx.org_id) if slug is None else \
+        sa.select(o.c.require_mfa).join(db.orgs, db.orgs.c.id == o.c.org_id).where(db.orgs.c.slug == slug)
     with sec.engine().connect() as con:
-        required = con.execute(sa.select(sec.org_security.c.require_mfa)
-                               .where(sec.org_security.c.org_id == ctx.org_id)).scalar()
-        return bool(required) and not mfa_enabled(con, ctx.user_id)
+        return bool(con.execute(which).scalar()) and not mfa_enabled(con, ctx.user_id)
 
 
 def _mfa_ticket(con: Connection, user_id: str, org_id: str, now: float) -> dict[str, Any]:
@@ -1068,6 +1076,8 @@ def complete_mfa(ticket: str, code: str | None, recovery: str | None, now: float
         if step is not None or used is not None:
             if con.execute(t.delete().where(t.c.token_hash == hashed)).rowcount != 1:
                 raise BadCredentials  # a racing request spent it first
+            if _role_there(con, row["org_id"], user_id) is None:
+                raise BadCredentials  # removed from the org since the password; start again
             values = ({"last_step": step} if step is not None else
                       {"recovery": json.dumps([h for h in json.loads(held["recovery"]) if h != used])})
             con.execute(sec.user_mfa.update().where(sec.user_mfa.c.user_id == user_id).values(**values))
@@ -1093,13 +1103,36 @@ def mfa_status(user_id: str) -> dict[str, Any]:
                 "required_by": _requiring_orgs(con, user_id)}
 
 
+class WrongCode(Invalid):
+    """A wrong code from someone already signed in."""
+
+
+def _counting_wrong_codes(user_id: str, now: float, change: Callable[[Connection], Any]) -> Any:
+    """Six digits are few enough to try them all, and a stolen session could, to turn
+    two-step off. Its own count, apart from the sign-in lock, so whoever holds that session
+    cannot lock the owner out of signing in."""
+    key = f"mfa:{user_id}"
+    ratelimit.check(key, now)
+    try:
+        with sec.engine().begin() as con:
+            done = change(con)
+    except WrongCode:
+        if ratelimit.fail(key, now):
+            with sec.engine().begin() as con:
+                audit_user(con, user_id, principal_of(user_id), "mfa.lock", {"minutes": 15}, now)
+        raise
+    ratelimit.clear(key)
+    return done
+
+
 def mfa_enrol(user_id: str, now: float, code: str | None = None) -> dict[str, str]:
     """A secret waiting for its first code. It counts for nothing until confirmed. With
     two-step already on, this is a new phone: it takes a current code or a recovery
     code, and the old secret keeps working until the new one is confirmed."""
     secret = mfa.new_secret()
     sealed = mfa.seal(user_id, secret)
-    with sec.engine().begin() as con:
+
+    def change(con: Connection) -> str:
         email = con.execute(sa.select(db.users.c.email).where(db.users.c.id == user_id)).scalar_one()
         if mfa_enabled(con, user_id):
             _prove(con, user_id, code, now)
@@ -1108,6 +1141,9 @@ def mfa_enrol(user_id: str, now: float, code: str | None = None) -> dict[str, st
             con.execute(sec.user_mfa.delete().where(sec.user_mfa.c.user_id == user_id))
             con.execute(sec.user_mfa.insert().values(user_id=user_id, sealed="", pending=sealed, enabled_at=None,
                                                      last_step=0, recovery="[]"))
+        return email
+
+    email = _counting_wrong_codes(user_id, now, change)
     return {"secret": mfa.b32(secret), "otpauth_uri": mfa.uri(secret, email)}
 
 
@@ -1148,7 +1184,7 @@ def _prove(con: Connection, user_id: str, code: str | None, now: float) -> dict[
     left = json.loads(row["recovery"])
     used = mfa.code_hash(code or "")
     if used not in left:
-        raise Invalid("that code does not match")
+        raise WrongCode("that code does not match")
     con.execute(sec.user_mfa.update().where(sec.user_mfa.c.user_id == user_id)
                 .values(recovery=json.dumps([h for h in left if h != used])))
     audit_user(con, user_id, principal_of(user_id), "mfa.recovery_used", {}, now)
@@ -1156,7 +1192,7 @@ def _prove(con: Connection, user_id: str, code: str | None, now: float) -> dict[
 
 
 def mfa_disable(ctx: Ctx, code: str | None, now: float) -> None:
-    with sec.engine().begin() as con:
+    def change(con: Connection) -> None:
         required = _requiring_orgs(con, ctx.user_id)
         if required:
             raise Conflict(f"{', '.join(required)} requires two-step sign in, so it has to stay on")
@@ -1164,14 +1200,19 @@ def mfa_disable(ctx: Ctx, code: str | None, now: float) -> None:
         con.execute(sec.user_mfa.delete().where(sec.user_mfa.c.user_id == ctx.user_id))
         audit_user(con, ctx.user_id, ctx.principal, "mfa.disable", {}, now)
 
+    _counting_wrong_codes(ctx.user_id, now, change)
+
 
 def mfa_new_recovery(ctx: Ctx, code: str | None, now: float) -> list[str]:
     codes = mfa.recovery_codes()
-    with sec.engine().begin() as con:
+
+    def change(con: Connection) -> None:
         _prove(con, ctx.user_id, code, now)
         con.execute(sec.user_mfa.update().where(sec.user_mfa.c.user_id == ctx.user_id)
                     .values(recovery=json.dumps([mfa.code_hash(c) for c in codes])))
         audit_user(con, ctx.user_id, ctx.principal, "mfa.recovery_new", {}, now)
+
+    _counting_wrong_codes(ctx.user_id, now, change)
     return codes
 
 

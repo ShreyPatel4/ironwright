@@ -25,6 +25,10 @@ ORG_NAME = "Ironwright demo"
 _SLUG = re.compile(r"[a-z][a-z0-9-]{2,39}")
 
 
+class Closing(Exception):
+    """The demo org is being deleted, so nobody new comes in."""
+
+
 def demo_org() -> str | None:
     slug = (setting("DEMO_ORG") or "").strip()
     if not slug:
@@ -73,6 +77,8 @@ def visit(slug: str, now: float, seen: dict[str, str] | None = None) -> dict[str
             with sec.engine().begin() as con:
                 _sweep(con, now)
                 org_id = _org_id(con, slug, now)
+                if service.is_deleting(con, org_id):
+                    raise Closing
                 user_id = service._id()
                 con.execute(db.users.insert().values(id=user_id, email=f"visitor-{user_id[:12]}@{DOMAIN}",
                                                      pw_hash=service._NOBODY, created_at=now))

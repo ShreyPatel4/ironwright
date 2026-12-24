@@ -81,7 +81,10 @@ def auth_demo(request: Request) -> JSONResponse:
     slug = visitor.demo_org()
     if slug is None:
         raise HTTPException(404, "this server has no demo org")
-    return opened(request, visitor.visit(slug, auth._now(), seen(request)))
+    try:
+        return opened(request, visitor.visit(slug, auth._now(), seen(request)))
+    except visitor.Closing:
+        raise HTTPException(404, "this server has no demo org") from None
 
 
 @router.post("/auth/signup", status_code=201)
@@ -261,6 +264,8 @@ class OrgSecurityBody(BaseModel):
 def _conflicts(change: Any) -> Any:
     try:
         return change()
+    except ratelimit.Locked as e:
+        raise HTTPException(429, "too many wrong codes. Wait 15 minutes and try again") from e
     except mfa.NoSecret as e:
         raise HTTPException(503, str(e)) from None
     except tenancy.Conflict as e:

@@ -666,3 +666,60 @@ def test_org_b_cannot_see_propose_request_or_decide_on_org_a(client, ws):
         r = client.request(method, url, headers=bearer(b), json=body)
         assert r.status_code == 404 and r.json()["detail"] == NOT_FOUND, (method, url, r.text)
     assert len(pending(client, ws)) == 1
+
+
+# ---------------------------------------------------------------- API tokens
+
+def _token(c, who, name="ci"):
+    r = c.post(f"/orgs/{who['org_slug']}/tokens", headers=bearer(who), json={"name": name, "scopes": ["act:request"]})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _permit_tokens(who, action):
+    """What an operator writes by hand: accepting an action permits people only."""
+    path = tenant_dir(who["org_id"]) / "workspaces" / SLUG / "policies.yaml"
+    doc = yaml.safe_load(path.read_text())
+    doc["rules"].append({"id": "tokens-may-ask", "effect": "permit", "principal": "service:*",
+                         "action": f"action:{action}", "when": "role in ['member']"})
+    path.write_text(yaml.safe_dump(doc))
+
+
+def test_accepting_an_action_does_not_permit_tokens(client, ws):
+    action = authored(client, ws)["name"]
+    assert request(client, _token(client, ws), action, a_claim(client, ws))["status"] == "denied"
+    assert pending(client, ws) == []
+
+
+def test_a_token_asks_and_someone_other_than_its_maker_approves(client, ws):
+    action = authored(client, ws)["name"]
+    _permit_tokens(ws, action)
+    made, claim = _token(client, ws), a_claim(client, ws)
+    assert request(client, made, action, claim)["status"] == "needs_approval"
+    (row,) = pending(client, ws)
+    assert row["actor"] == f"service:{made['id']}"
+    mine = decide(client, ws, row["seq"])
+    assert mine.status_code == 403 and "your own API token" in mine.json()["detail"]
+    other = decide(client, join_as(client, ws, "ada", "admin"), row["seq"])
+    assert other.status_code == 200 and other.json()["status"] == "applied", other.text
+
+
+def test_a_revoked_tokens_request_cannot_be_approved(client, ws):
+    action = authored(client, ws)["name"]
+    _permit_tokens(ws, action)
+    made = _token(client, ws)
+    request(client, made, action, a_claim(client, ws))
+    (row,) = pending(client, ws)
+    ada = join_as(client, ws, "ada", "admin")
+    assert client.delete(f"/orgs/{ws['org_slug']}/tokens/{made['id']}", headers=bearer(ws)).status_code == 200
+    assert decide(client, ada, row["seq"]).json()["status"] == "denied"
+
+
+def test_a_token_never_runs_an_action_that_needs_no_approval(client, ws):
+    action = authored(client, ws, requires_approval=False)["name"]
+    _permit_tokens(ws, action)
+    claim = a_claim(client, ws)
+    r = client.post(f"{ACTIONS}/{action}", headers=bearer(_token(client, ws)),
+                    json={"params": {"claim_id": claim["_id"], "status": "closed"}})
+    assert r.status_code == 403 and "without an approval" in r.json()["detail"]
+    assert len(history(client, ws, claim)) == 1

@@ -57,6 +57,7 @@ def bucket(scope: Scope) -> str:
     new address for every try, so those count together."""
     found = of(scope) or "unknown"
     try:
+        found = _plain(ipaddress.ip_address(found))  # a dual stack socket shows IPv4 as ::ffff:
         ip = ipaddress.ip_address(found)
     except ValueError:
         return found

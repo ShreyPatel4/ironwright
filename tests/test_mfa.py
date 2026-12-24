@@ -330,3 +330,66 @@ def test_a_reset_burns_waiting_tickets(client):
         token = service._new_link(con, "reset", user_id, auth._now())
     assert client.post("/auth/reset", json={"token": token, "password": "a-brand-new-secret-7"}).status_code == 200
     assert client.post("/auth/mfa", json={"ticket": ticket, "code": code_for(secret, skew=1)}).status_code == 401
+
+
+def test_wrong_codes_inside_a_session_run_out(client):
+    """A stolen session must not get to try all six digits and turn two-step off."""
+    secret, s, _ = enrol(client, signup(client))
+    wrong = lambda: client.post("/auth/mfa/disable", headers=bearer(s), json={"code": "000000"}).status_code  # noqa: E731
+    assert [wrong() for _ in range(11)] == [422] * 10 + [429]
+    for path in ("disable", "enrol", "recovery-codes"):
+        r = client.post(f"/auth/mfa/{path}", headers=bearer(s), json={"code": code_for(secret, skew=1)})
+        assert r.status_code == 429, path
+    assert "mfa.lock" in [x["action"] for x in usage.audit_log(s["org_id"])]
+    assert login(client).status_code == 200, "the owner can still sign in"
+
+
+def _acme_and_beta(client):
+    """Acme requires two-step sign in. Its second admin has none, and is in beta as well."""
+    _, owner, _ = enrol(client, signup(client))
+    beta = signup(client, "admin@b.example", "Beta")
+    invite = client.post(f"/orgs/{owner['org_slug']}/invites", headers=bearer(owner),
+                         json={"email": "admin@b.example", "role": "admin"}).json()["token"]
+    joined = client.post("/auth/accept-invite", json={"token": invite, "password": PASSWORD})
+    assert joined.status_code == 200, joined.text
+    assert client.put(f"/orgs/{owner['org_slug']}/security", headers=bearer(owner),
+                      json={"require_mfa": True}).status_code == 200
+    beta = client.post(f"/orgs/{beta['org_slug']}/switch", headers=bearer(joined.json())).json()
+    return owner, beta
+
+
+def test_a_session_in_another_org_does_not_get_round_required_mfa(client):
+    from fastapi.routing import APIRoute
+
+    owner, beta = _acme_and_beta(client)
+    slug, h = owner["org_slug"], bearer(beta)
+    assert client.get("/workspaces", headers=h).status_code == 200, "beta asks for nothing"
+    assert client.get(f"/orgs/{beta['org_slug']}/members", headers=h).status_code == 200
+
+    def routes(rs):
+        for r in rs:
+            if isinstance(r, APIRoute):
+                yield r.path, r.methods
+            for attr in ("routes", "original_router"):
+                inner = getattr(r, attr, None)
+                yield from routes(getattr(inner, "routes", inner) or [])
+    seen = 0
+    for path, methods in set((p, tuple(m)) for p, m in routes(client.app.routes)):
+        if not path.startswith("/orgs/{slug}") or path == "/orgs/{slug}/switch":
+            continue
+        url = path.replace("{slug}", slug).replace("{user_id}", owner["user_id"]).replace("{token_id}", "x")
+        for method in methods:
+            r = client.request(method, url, headers=h, json={} if method != "GET" else None)
+            assert r.status_code == 403 and "two-step" in r.json()["detail"], (method, path, r.text)
+            seen += 1
+    assert seen >= 10, "the sweep found the routes"
+
+
+def test_a_ticket_for_an_org_you_were_removed_from_opens_nothing(client):
+    owner, beta = _acme_and_beta(client)
+    secret, beta, _ = enrol(client, beta)
+    with store.engine().begin() as con:
+        ticket = service._mfa_ticket(con, beta["user_id"], owner["org_id"], auth._now())["ticket"]
+    service.remove_member(owner["org_id"], beta["user_id"], owner["user_id"], owner["principal"], auth._now())
+    r = client.post("/auth/mfa", json={"ticket": ticket, "code": code_for(secret, skew=1)})
+    assert r.status_code == 401, r.text

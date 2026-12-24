@@ -9,6 +9,14 @@ x-hosted-env: &hosted-env
   IRONWRIGHT_DATA: /data
   IRONWRIGHT_DEV_OPEN: ${IRONWRIGHT_DEV_OPEN:-0}
   IRONWRIGHT_SECRET_KEY: ${IRONWRIGHT_SECRET_KEY:-}
+  # Who may sign up, the demo door, mail, and the proxy's client address header.
+  IRONWRIGHT_SIGNUP: ${IRONWRIGHT_SIGNUP:-}
+  IRONWRIGHT_DEMO_ORG: ${IRONWRIGHT_DEMO_ORG:-}
+  IRONWRIGHT_PUBLIC_URL: ${IRONWRIGHT_PUBLIC_URL:-http://127.0.0.1:8000}
+  IRONWRIGHT_MAIL: ${IRONWRIGHT_MAIL:-file}
+  IRONWRIGHT_MAIL_KEY: ${IRONWRIGHT_MAIL_KEY:-}
+  IRONWRIGHT_MAIL_FROM: ${IRONWRIGHT_MAIL_FROM:-}
+  IRONWRIGHT_CLIENT_IP_HEADER: ${IRONWRIGHT_CLIENT_IP_HEADER:-}
   # /metrics stays shut until this is set. docs/operations.md has what to watch.
   IRONWRIGHT_METRICS_TOKEN: ${IRONWRIGHT_METRICS_TOKEN:-}
   # With the otel profile: http://otel-collector:4318. Empty means no export.

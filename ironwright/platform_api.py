@@ -54,6 +54,7 @@ from .packs import list_packs, load_pack
 from .resolve import find as find_workspace
 from .resolve import is_tenant, workspace_pack
 from .scenario.spec import SpecError
+from .security import tokens
 from .security.routes import router as auth_router
 from .tenancy import DEV_ORG_ID, Ctx, byokey, quotas, visitor
 from .tenancy import service as tenancy
@@ -128,7 +129,7 @@ _TENANT_PREFIX_LEN = 10
 _MAX_TENANT_WS_NAME = 40 - _TENANT_PREFIX_LEN
 # Folders under the data root that hold every tenant. Deleting a workspace removes
 # its folder, so no workspace may ever take one of these names.
-_TENANT_TREE = frozenset({"tenants", "demo"})
+_TENANT_TREE = frozenset({"tenants", "demo", "outbox"})
 
 # Writes in the sense of HTTP, reads in the sense of data. A viewer may run
 # them, and a tenant may run them on a demo pack.
@@ -212,6 +213,10 @@ def _gate(request: Request) -> None:
         role = tenancy.role_in(c.user_id, request.path_params["slug"])
         if role is None:
             raise HTTPException(404, NOT_FOUND)
+        # ctx() asked about the session's org. This one may be another, with a stricter rule.
+        if template != "/orgs/{slug}/switch" and not auth_mod.dev_open() \
+                and tenancy.mfa_setup_required(c, request.path_params["slug"]):
+            raise HTTPException(403, auth_mod.MFA_FIRST)
     elif template.startswith("/workspaces/{name}"):
         name = request.path_params["name"]
         if not tenancy.can_see_workspace(c, name):
@@ -309,7 +314,11 @@ def _deciding(pack):
 
 
 def _requester_role(c: Ctx, actor: str) -> str | None:
-    """The role the requester holds now, in this org. Gone from the org means no role."""
+    """The role the requester holds now, in this org. Gone from the org means no role, and
+    so does a revoked token."""
+    if auth_mod.is_service(actor):
+        made = tokens.behind(c.org_id, actor)
+        return "member" if made and made[1] else None
     if not actor.startswith("user:"):
         return None
     return tenancy.role_in(actor.removeprefix("user:"), c.org_slug)
@@ -539,6 +548,10 @@ def create_platform_app() -> FastAPI:
                 raise HTTPException(404, f"no pending approval with seq {seq}")
             if row["actor"] == approver:
                 raise HTTPException(403, "you asked for this, so someone else decides it")
+            if auth_mod.is_service(row["actor"]):
+                made = tokens.behind(c.org_id, row["actor"])
+                if made and made[0] == approver:
+                    raise HTTPException(403, "your own API token asked for this, so someone else decides it")
             context = {"role": _requester_role(c, row["actor"])} if pack.is_tenant else None
             if body.decision == "deny":
                 ont.store.audit(actor=approver, on_behalf_of=row["actor"],
@@ -566,6 +579,8 @@ def create_platform_app() -> FastAPI:
         pack = _serving_pack(name, c)
         if pack.is_tenant and action not in (pack.ontology.get("actions") or {}):
             raise HTTPException(404, f"no action named {action}; an owner or admin authors one first")
+        if auth_mod.is_service(actor) and not pack.ontology["actions"][action].get("requires_approval"):
+            raise HTTPException(403, "this action runs without an approval, so an API token cannot ask for it")
         with _ontology(pack) as ont:
             return ont.act(action, body.params, actor=actor,
                            # On a tenant workspace only the session says who is asking.

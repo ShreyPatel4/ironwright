@@ -52,6 +52,25 @@ def test_opening_a_store_that_exists_writes_nothing(tmp_path):
     assert path.read_bytes() == before
 
 
+def test_opening_a_lake_nobody_has_opened_from_many_threads(tmp_path, monkeypatch):
+    """The catalog looks and then writes, so first opens at once used to lose that race."""
+    from ironwright.lake import Lakehouse
+    from ironwright.packs import load_pack
+
+    for i in range(6):
+        monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path / str(i)))
+        pack = load_pack("banking_aml")
+        pack.paths.ensure()
+        gate = Barrier(THREADS)
+
+        def one(_: int, gate=gate, pack=pack) -> list[str]:
+            gate.wait()
+            return Lakehouse(pack).tables()
+
+        with ThreadPoolExecutor(THREADS) as pool:
+            assert list(pool.map(one, range(THREADS))) == [[]] * THREADS
+
+
 def test_parallel_reads_of_a_demo_pack_all_answer(tmp_path, monkeypatch):
     """The issue's own request mix, on a store with no lake behind it."""
     monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path))
