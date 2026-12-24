@@ -315,3 +315,40 @@ def test_the_whole_journey_survives_a_wiped_disk_and_a_restart(hosted):
     with client() as c:
         after = _snapshot_of_the_org(c, who)
     assert after == before
+
+
+def test_a_governed_action_and_a_waiting_request_survive_a_wiped_disk(hosted):
+    """The permit, the applied change, what a later run needs to put it back, and a request
+    still waiting for a second person. Each lives in a different file or table."""
+    from test_silver_journey import created, join_as, profiled, start
+    from test_tenant_actions import a_claim, authored, decide, pending, request
+
+    with client() as c:
+        who = signup(c)
+        upload_id, proposal = profiled(c, who)
+        created(c, who, upload_id, proposal)
+        start(c, who, "run")
+        start(c, who, "ontology_propose")
+        onto = c.get(f"/workspaces/{SLUG}/ontology/proposal", headers=bearer(who)).json()
+        done = c.post(f"/workspaces/{SLUG}/ontology/accept", headers=bearer(who),
+                      json={"proposal_id": onto["id"], "edits": []})
+        assert done.status_code == 200, done.text
+        work(who["org_id"], done.json()["job_id"])
+        draft = authored(c, who)
+        member = join_as(c, who, "mo", "member")
+        claim = a_claim(c, who)
+        assert claim["status"] == "open"
+        assert request(c, member, draft["name"], claim)["status"] == "needs_approval"
+        assert decide(c, who, pending(c, who)[0]["seq"]).json()["status"] == "applied"
+        assert request(c, member, draft["name"], claim, "open")["status"] == "needs_approval"
+        waiting = pending(c, who)
+
+    restart(hosted)
+    with client() as c:
+        assert pending(c, who) == waiting and len(waiting) == 1
+        assert a_claim(c, who)["status"] == "closed"
+        start(c, who, "run")
+        assert a_claim(c, who)["status"] == "closed", "a run after the restart still puts the change back"
+        assert decide(c, who, waiting[0]["seq"]).json()["status"] == "applied"
+        assert a_claim(c, who)["status"] == "open"
+        assert c.get(f"/workspaces/{SLUG}/audit/verify", headers=bearer(who)).json()["intact"] is True
