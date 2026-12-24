@@ -329,3 +329,36 @@ def test_a_folder_with_the_same_bare_name_is_never_read(stack, built):
         assert (foreign / "org.json").exists()
     finally:
         shutil.rmtree(foreign)
+
+
+@pytest.mark.parametrize("broken", ["bad spec", "no spec", "no marker"])
+def test_a_broken_workspace_never_falls_through_to_a_folder_with_its_name(stack, built, broken):
+    """The gate lets a name in when the org has a folder. If the resolver asked for more than
+    that, a half written workspace would send these routes to somebody else's folder."""
+    [mine] = [d for d in (data_root() / "tenants").glob(f"*/workspaces/{built.workspace}")]
+    if broken == "bad spec":
+        (mine / "workspace.yaml").write_text("- not a spec\n")
+    elif broken == "no spec":
+        (mine / "workspace.yaml").unlink()
+    else:
+        [marker] = [f for f in mine.iterdir() if f.is_file() and f.name.startswith(".") and "lock" not in f.name]
+        marker.unlink()
+    foreign = data_root() / built.workspace
+    foreign.mkdir()
+    (foreign / "org.json").write_text(json.dumps({"company": "SOMEONE ELSE"}))
+    (foreign / ".owner").write_text("other")
+    (foreign / "escalations.jsonl").write_text(json.dumps(
+        {"moment": "escalated", "id": "esc-0001", "principal": "user:SOMEONE ELSE", "action": "x"}) + "\n")
+    (foreign / ".ironwright-workspace").write_text(json.dumps({"created_by": "ironwright", "name": built.workspace}))
+    held = {f.name: f.read_bytes() for f in foreign.iterdir()}
+    try:
+        for method, path, body in [("GET", "organization", None), ("GET", "orgpolicy/preview", None),
+                                   ("GET", "escalations", None), ("POST", "orgpolicy/apply", {}),
+                                   ("POST", "escalations/esc-0001/decide", {"decision": "deny"}), ("DELETE", "", None)]:
+            got = stack.call(method, f"/workspaces/{built.workspace}/{path}".rstrip("/"), body=body,
+                             token=built.a_token)
+            assert got.status == 404 or (path == "escalations" and got.json() == []), (method, path, got.raw)
+            assert b"SOMEONE ELSE" not in got.raw
+        assert {f.name: f.read_bytes() for f in foreign.iterdir()} == held
+    finally:
+        shutil.rmtree(foreign)

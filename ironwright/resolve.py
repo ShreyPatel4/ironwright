@@ -10,6 +10,7 @@ from __future__ import annotations
 from fastapi import HTTPException
 
 from . import workspaces_tenant as wt
+from .config import UnsafePath, data_root, safe_child
 from .ontology.propose import askable
 from .packs import Pack, list_packs, load_pack
 from .tenancy.models import Ctx
@@ -36,17 +37,15 @@ def workspace_pack(name: str, c: Ctx) -> Pack:
 
 
 def is_tenant(name: str, c: Ctx) -> bool:
-    """Whether the name is this org's own workspace. It asks without validating, so a
-    workspace with a broken spec still counts as one."""
+    """Whether the name is this org's own workspace. It asks the gate's own question, is
+    there a folder, so a workspace with a broken or half written spec still counts as one.
+    If the two could disagree, a bare-name route would go on to someone else's folder."""
     if name in list_packs():
         return False
     try:
-        wt.read_workspace(c.org_id, name)
-    except FileNotFoundError:
+        return safe_child(data_root() / "tenants" / c.org_id / "workspaces", name).is_dir()
+    except UnsafePath:
         return False
-    except wt.WorkspaceError:
-        return True
-    return True
 
 
 def refuse_outbound(name: str, c: Ctx, where: str) -> None:
