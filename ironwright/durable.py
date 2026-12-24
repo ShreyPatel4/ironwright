@@ -37,6 +37,8 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -54,7 +56,10 @@ SHA = re.compile(r"[0-9a-f]{64}")
 # such as .source_versions.lock in a workspace. "." and ".." never match.
 PART = re.compile(r"\.?" + FILE_NAME.pattern)
 SIDECARS = (".wal", "-wal", "-shm", "-journal")
-SQLITE_MAGIC = b"SQLite format 3\x00"
+SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+# What is on its way to being something else: an upload still arriving, a file about to be
+# renamed into place. The finished thing is carried by the write that finishes it.
+UNFINISHED_DIR, UNFINISHED_FILE = ".partial", re.compile(r"\..*\.tmp")
 MANIFEST_VERSION = 1
 MAX_DEPTH = 32
 CHECKPOINT_TRIES = 20  # a reader in another process holds DuckDB's file lock briefly
@@ -74,7 +79,12 @@ class Busy(DurableError):
 
 
 class Unavailable(DurableError):
-    """The object store did not answer."""
+    """The object store did not answer, or this disk could not take the answer. Nothing is
+    known to be wrong with the snapshot, so the only right move is to try again."""
+
+
+class Forgotten(DurableError):
+    """This org was deleted. Nothing brings it back."""
 
 
 # ---------------------------------------------------------------- the store
@@ -221,6 +231,10 @@ def _generation_file(org_id: str) -> Path:
     return config.data_root() / ".durable" / f"{org_id}.gen"
 
 
+def _gone(org_id: str) -> Path:
+    return config.data_root() / ".durable" / f"{org_id}.gone"
+
+
 def _local_generation(org_id: str) -> int | None:
     """Every request asks this, so it reads a few bytes, never the manifest."""
     try:
@@ -231,7 +245,8 @@ def _local_generation(org_id: str) -> int | None:
 
 def _write_marker(org_id: str, generation: int, manifest: dict[str, Any], index: dict[str, list]) -> None:
     """The full state first, the generation last: a disk with a .gen has a whole marker."""
-    for path, body in ((_marker(org_id), json.dumps({"generation": generation, "manifest": manifest, "index": index})),
+    for path, body in ((_marker(org_id), json.dumps({"generation": generation, "manifest": manifest, "index": index,
+                                                      "store": config.state_uri()})),
                        (_state_dir() / f"{org_id}.gen", str(generation))):
         tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}")
         config.write_private(tmp, body)
@@ -348,6 +363,8 @@ def ensure_hydrated(org_id: str) -> int | None:
         found = _local_generation(org_id)
         if found is not None:
             return found
+        if _gone(org_id).exists():
+            raise Forgotten(f"org {org_id} was deleted")
         return _hydrate(org_id)
 
 
@@ -365,15 +382,23 @@ def _hydrate(org_id: str) -> int:
         _write_marker(org_id, 0, {}, {})
         return 0
     manifests = [_check_manifest(org_id, raw) for raw in raws]  # any tamper refuses the org
+    # The next commit counts on from the newest generation there is, even when that one is
+    # broken, so two different snapshots never carry one number.
+    newest = max(m["generation"] for m in manifests)
     problems = []
     for manifest in manifests:
         try:
             index = _pull(org_id, manifest)
-        except (DurableError, OSError) as e:
+        except OSError as e:
+            # A timeout or a full disk says nothing about the snapshot. Falling back here would
+            # publish the older one as the truth at the next write.
+            raise Unavailable(f"could not pull generation {manifest['generation']}: {type(e).__name__}") from e
+        except DurableError as e:
             problems.append(f"generation {manifest['generation']}: {e}")
+            _report("durable.generation_broken", org_id, e)
             continue
-        _write_marker(org_id, manifest["generation"], manifest, index)
-        log.info("hydrated org %s at generation %s", org_id, manifest["generation"])
+        _write_marker(org_id, newest, manifest, index)
+        log.info("hydrated org %s from generation %s", org_id, manifest["generation"])
         return manifest["generation"]
     raise DurableError("no whole generation to hydrate: " + "; ".join(problems))
 
@@ -432,9 +457,18 @@ def persist(org_id: str) -> int | None:
         return None
     _org(org_id)
     with org_lock(org_id):
+        if _gone(org_id).exists():
+            raise Forgotten(f"org {org_id} was deleted")
         ensure_hydrated(org_id)
         state = _read_marker(org_id) or {"generation": 0, "manifest": {}, "index": {}}
         gen = int(state["generation"])
+        remote = store().get(_key(org_id, "manifest.json"))
+        resend = bool(gen) and (state.get("store") != config.state_uri() or remote is None)
+        if resend:
+            # Another store than the one this disk last wrote to, or one that was emptied. What
+            # is here is the newest there is, and none of it can be assumed to be over there.
+            there = _check_manifest(org_id, remote)["generation"] if remote else 0
+            gen, state = max(gen, there), {"generation": gen, "manifest": {}, "index": {}}
         prev = state["manifest"].get("files", {}) if state["manifest"] else {}
         root = config.tenant_dir(org_id)
         if not root.exists():
@@ -442,7 +476,7 @@ def persist(org_id: str) -> int | None:
                 raise DurableError(f"tenant folder for {org_id} is missing; forget() is the only way to drop an org")
             return gen
         files, index = _scan(org_id, root, state["index"], prev)
-        if files == prev:
+        if files == prev and not resend:
             _write_marker(org_id, gen, state["manifest"], index)
             return gen
         manifest = {"version": MANIFEST_VERSION, "org_id": org_id, "generation": gen + 1,
@@ -468,13 +502,25 @@ def _commit(org_id: str, manifest: dict[str, Any], prev: dict[str, Any]) -> None
 
 def _scan(org_id: str, root: Path, index: dict[str, list],
           prev: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list]]:
+    """Requests do not take the org lock, so a file can go while this walks: a refused upload
+    is cleaned up, a source is replaced. It may have moved to a name already passed, so look
+    once more. Gone twice is gone."""
+    files, new_index, moved = _scan_once(org_id, root, index, prev)
+    if moved:
+        files, new_index, _ = _scan_once(org_id, root, {**index, **new_index}, prev)
+    return files, new_index
+
+
+def _scan_once(org_id: str, root: Path, index: dict[str, list],
+               prev: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list], bool]:
     s = store()
     known = {e["sha256"] for e in prev.values()}
+    moved = False
     files: dict[str, Any] = {}
     new_index: dict[str, list] = {}
     tmp_dir = config.private_dir(_state_dir() / "staging")
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
+        dirnames[:] = sorted(d for d in dirnames if not d.endswith(UNFINISHED_DIR))
         here = Path(dirpath)
         for name in [*dirnames, *filenames]:
             if (here / name).is_symlink():
@@ -482,13 +528,17 @@ def _scan(org_id: str, root: Path, index: dict[str, list],
         for name in sorted(filenames):
             path = here / name
             rel = path.relative_to(root).as_posix()
-            if name.endswith(SIDECARS):
+            if name.endswith(SIDECARS) or UNFINISHED_FILE.fullmatch(name):
                 continue
             try:
                 _check_rel(rel)
             except Tampered:
                 raise DurableError(f"the manifest cannot carry this file name: {rel!r}") from None
-            st = path.stat()
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                moved = True
+                continue
             mode = st.st_mode & 0o777
             sig = _signature(path, st)
             cached = index.get(rel)
@@ -510,9 +560,13 @@ def _scan(org_id: str, root: Path, index: dict[str, list],
                 files[rel] = {"sha256": sha, "size": tmp.stat().st_size, "mode": mode}
                 if sig is not None:
                     new_index[rel] = [*sig, sha]
+            except FileNotFoundError:
+                if path.exists():  # it is not this file that went missing
+                    raise
+                moved = True
             finally:
                 tmp.unlink(missing_ok=True)
-    return files, new_index
+    return files, new_index, moved
 
 
 def _signature(path: Path, st: os.stat_result) -> list[int] | None:
@@ -537,13 +591,8 @@ def _local_files(root: Path) -> list[Path]:
 
 
 def _is_live_db(path: Path) -> bool:
-    if path.suffix == ".duckdb":
-        return True
-    try:
-        with path.open("rb") as fh:
-            return fh.read(16) == SQLITE_MAGIC
-    except OSError:
-        return False
+    """By name, never by looking inside. See _copy_apart for what opening one costs."""
+    return path.suffix == ".duckdb" or path.suffix in SQLITE_SUFFIXES
 
 
 def _snapshot(path: Path, dest: Path) -> str | None:
@@ -551,7 +600,12 @@ def _snapshot(path: Path, dest: Path) -> str | None:
     if path.suffix == ".duckdb":
         if not _checkpoint_duckdb(path):
             return None
-    elif _is_live_db(path):
+        before = path.stat()
+        sha = _copy_apart(path, dest)
+        after = path.stat()
+        same = (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+        return sha if same and not _wal_pending(path) else None
+    if _is_live_db(path):
         _backup_sqlite(path, dest)
         return _hash_file(dest)
     before = path.stat()
@@ -563,9 +617,39 @@ def _snapshot(path: Path, dest: Path) -> str | None:
     after = path.stat()
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         return None
-    if path.suffix == ".duckdb" and _wal_pending(path):
-        return None
     return digest.hexdigest()
+
+
+_COPY = """
+import hashlib, os, sys
+digest = hashlib.sha256()
+try:
+    src = open(sys.argv[1], "rb")
+except FileNotFoundError:
+    sys.exit(3)
+out = os.fdopen(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb")
+with src, out:
+    while chunk := src.read(1 << 20):
+        digest.update(chunk)
+        out.write(chunk)
+print(digest.hexdigest())
+"""
+
+
+def _copy_apart(path: Path, dest: Path) -> str:
+    """Copy a DuckDB file from another process, and return its sha256.
+
+    DuckDB keeps other processes out with a POSIX lock, and the kernel drops every POSIX lock
+    a process holds on a file when that process closes any descriptor for it. Reading the
+    store here would unlock it under a request that has it open, and a job in the worker
+    could then write the same file. That corrupts it. A process of its own holds no lock."""
+    got = subprocess.run([sys.executable, "-I", "-c", _COPY, str(path), str(dest)],
+                         capture_output=True, text=True, check=False)
+    if got.returncode == 3:
+        raise FileNotFoundError(path)
+    if got.returncode != 0:
+        raise OSError(f"could not copy {path.name}")
+    return got.stdout.strip()
 
 
 def _wal_pending(path: Path) -> bool:
@@ -620,11 +704,14 @@ def _hash_file(path: Path) -> str:
 # ---------------------------------------------------------------- forget
 
 def forget(org_id: str) -> None:
-    """Drop an org's snapshot and this disk's marker. Only the org deletion job calls this."""
+    """Drop an org's snapshot and this disk's marker. Only the org deletion calls this, and it
+    raises when the store does not answer, so a deletion is never called done with a copy left.
+    The mark stays: a request that was already running must not bring the org back."""
     if not enabled():
         return
     _org(org_id)
     with org_lock(org_id):
+        config.write_private(_state_dir() / f"{org_id}.gone", "")
         store().delete_tree(f"tenants/{org_id}")
         _generation_file(org_id).unlink(missing_ok=True)
         _marker(org_id).unlink(missing_ok=True)
@@ -647,6 +734,8 @@ def persist_quietly(org_id: str, wait: float | None = PERSIST_WAIT_SECONDS) -> N
     try:
         with org_lock(org_id, timeout=wait):
             persist(org_id)
+    except Forgotten:
+        return
     except Busy:
         threading.Thread(target=persist_quietly, args=(org_id, None), daemon=True,
                          name=f"persist-{org_id[:8]}").start()
@@ -695,21 +784,18 @@ class PersistAfterWrite:
 
 
 @contextlib.contextmanager
-def job_scope(org_id: str) -> Iterator[None]:
-    """A job owns its org from claim to finish: nothing else writes or persists it meanwhile."""
+def job_scope(org_id: str, kind: str = "") -> Iterator[None]:
+    """A job owns its org from claim to finish: nothing else writes or persists it meanwhile.
+    A deletion needs none of the org's files, and a snapshot too broken to pull is no reason
+    to keep one, so it does not hydrate."""
     with org_lock(org_id):
-        ensure_hydrated(org_id)
+        if kind != "org_delete":
+            ensure_hydrated(org_id)
         yield
 
 
 def after_job(org_id: str, kind: str, state: str) -> None:
     """Inside job_scope, before the job is marked finished."""
-    if not enabled():
-        return
-    if kind == "org_delete" and state == "succeeded":
-        try:
-            forget(org_id)
-        except Exception as e:  # noqa: BLE001
-            _report("durable.forget_failed", org_id, e)
+    if not enabled() or kind == "org_delete":  # delete_org_data forgets the snapshot itself
         return
     persist_quietly(org_id, wait=None)

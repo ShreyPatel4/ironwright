@@ -388,6 +388,14 @@ the zip alone.
 
 **Fix.** One resolver, `_serving_pack`, takes what `resolve.workspace_pack` finds and adds the org's accepted actions. On a tenant workspace decide signs with the session and nothing else, and refuses the requester on approve and on deny. The body field stays for demo packs. A third trap sat beside these: `POST /actions/{action}` would have taken `propose` and `accept` as action names, so the authoring router goes in first and both names are reserved.
 
+## 34. Saving the store unlocked it
+
+**Symptom.** None, in any test. A reviewer asked what happens when a request has a workspace's store open while another request's write is being persisted, and a worker's job then opened the same store and wrote to it. After that the audit log could not be read.
+
+**Cause.** DuckDB keeps other processes out with a POSIX lock. The kernel drops every such lock a process holds on a file as soon as that process closes any descriptor for it. The persist read the store to hash and copy it, closed it, and unlocked it for the request that still had it open.
+
+**Fix.** The copy runs in a small process of its own, which holds no lock to lose, and nothing opens a database just to see what it is. The test holds a store open, persists twice, and asks another process to write each time. The same review found that one timeout during a restore went back a generation for good, and that a deletion could be called done with a full copy left in the bucket. A timeout is now a 503, and the copy goes before the rows that let a deletion run again.
+
 ## Smaller ones
 
 - A session-scoped Playwright broke four MCP and upload tests in other files. It keeps an event loop running on the main thread, so their `asyncio.run()` refused to start. Each file passed alone. The browser now lives only as long as its own module.

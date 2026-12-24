@@ -242,6 +242,50 @@ def test_deleting_an_org_forgets_its_snapshot(hosted, monkeypatch):
     assert not (hosted.remote / "tenants" / who["org_id"]).exists()
 
 
+def test_a_deletion_is_not_done_while_a_copy_is_left_in_the_store(hosted, monkeypatch):
+    from ironwright.tenancy import service
+
+    monkeypatch.setattr(service, "_RETRY_WAITS", ())
+    real = durable.Store.delete_tree
+
+    def down(self, key):
+        raise OSError("the store is down")
+
+    with client() as c:
+        who = signup(c)
+        upload(c, who)
+        monkeypatch.setattr(durable.Store, "delete_tree", down)
+        r = c.post(f"/orgs/{who['org_slug']}/delete", headers=bearer(who), json={"confirm": who["org_slug"]})
+        assert r.status_code in (200, 202), r.text
+    jobs = JobStore()
+    [job] = [j for j in jobs.list(who["org_id"], "(org)") if j["kind"] == "org_delete"]
+    if job["state"] == "queued":
+        Worker(jobs).run_once(job["id"])
+    assert jobs.get(who["org_id"], job["id"])["state"] == "failed"
+    assert service.pending_deletions() == [who["org_id"]]
+    assert manifest(hosted, who["org_id"]) is not None
+
+    monkeypatch.setattr(durable.Store, "delete_tree", real)
+    Worker(jobs).run_once(service.resume_deletion(who["org_id"], jobs))
+    assert service.pending_deletions() == []
+    assert not (hosted.remote / "tenants" / who["org_id"]).exists()
+
+
+def test_a_snapshot_too_broken_to_pull_can_still_be_deleted(hosted, monkeypatch):
+    monkeypatch.setenv("IRONWRIGHT_RUNS_WAIT", "0")  # leave the job for a worker that starts on a fresh disk
+    with client() as c:
+        who = signup(c)
+        upload(c, who)
+        r = c.post(f"/orgs/{who['org_slug']}/delete", headers=bearer(who), json={"confirm": who["org_slug"]})
+        assert r.status_code == 202, r.text
+    shutil.rmtree(hosted.remote / "tenants" / who["org_id"] / "blobs")
+    restart(hosted)
+    jobs = JobStore()
+    [job] = [j for j in jobs.list(who["org_id"], "(org)") if j["kind"] == "org_delete"]
+    Worker(jobs).run_once(job["id"])
+    assert not (hosted.remote / "tenants" / who["org_id"]).exists()
+
+
 # ---------------------------------------------------------------- the whole journey, then a restart
 
 def _snapshot_of_the_org(c: TestClient, who: dict) -> dict:

@@ -6,6 +6,7 @@ block proves the same against a real S3 endpoint and skips without one.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -532,3 +533,140 @@ def test_on_s3_forget_leaves_no_key_behind(s3_env):
     durable.forget(ORG_A)
     assert _keys(s3_env, f"state/tenants/{ORG_A}/") == []
     assert _keys(s3_env, f"state/tenants/{ORG_B}/")
+
+
+# ---------------------------------------------------------------- what the review of #47 broke
+
+_HOLD = """
+import sys, duckdb
+try:
+    con = duckdb.connect(sys.argv[1])
+except duckdb.IOException:
+    print("locked"); sys.exit()
+con.execute("insert into t select * from range(5000)"); con.close(); print("wrote")
+"""
+
+
+def _store_file(org: str) -> Path:
+    config.ensure_tenant(org)
+    run = config.tenant_dir(org) / "workspaces" / "acme" / "run"
+    config.private_dir(run)
+    return run / "ontology.duckdb"
+
+
+def _from_another_process(db: Path) -> str:
+    return subprocess.run([sys.executable, "-c", _HOLD, str(db)], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def test_a_persist_does_not_unlock_a_store_a_request_has_open(env):
+    """The kernel drops a process's POSIX locks on a file when it closes any descriptor for it.
+    Without the lock the worker writes the same store at the same time, and it is corrupted."""
+    import duckdb
+
+    db = _store_file(ORG_A)
+    with contextlib.closing(duckdb.connect(str(db))) as con:
+        con.execute("create table t(x bigint)")
+    held = duckdb.connect(str(db))
+    held.execute("select count(*) from t").fetchall()
+    assert _from_another_process(db) == "locked"
+    durable.persist(ORG_A)
+    assert _from_another_process(db) == "locked"
+    durable.persist(ORG_A)  # the unchanged path looks at the file too
+    assert _from_another_process(db) == "locked"
+    held.close()
+    assert _from_another_process(db) == "wrote"
+
+
+def test_a_read_that_fails_halfway_is_not_a_reason_to_go_back_a_generation(env, monkeypatch):
+    for body in ("v1\n", "v2\n"):
+        write(ORG_A, "workspaces/acme/workspace.yaml", body)
+        durable.persist(ORG_A)
+    wipe(env)
+    real, calls = durable.Store.get_to, []
+
+    def once(self, key, dest):
+        calls.append(key)
+        if len(calls) == 1:
+            raise OSError("timed out")
+        return real(self, key, dest)
+
+    monkeypatch.setattr(durable.Store, "get_to", once)
+    with pytest.raises(durable.Unavailable):
+        durable.ensure_hydrated(ORG_A)
+    assert not config.tenant_dir(ORG_A).exists()
+    assert durable.ensure_hydrated(ORG_A) == 2
+    assert tree(ORG_A)["workspaces/acme/workspace.yaml"][0] == b"v2\n"
+
+
+def test_a_write_after_a_fallback_never_reuses_the_broken_generation_s_number(env):
+    for body in ("v1\n", "v2\n"):
+        write(ORG_A, "workspaces/acme/workspace.yaml", body)
+        durable.persist(ORG_A)
+    prefix = org_prefix(env, ORG_A)
+    sha = json.loads((prefix / "manifest.json").read_text())["files"]["workspaces/acme/workspace.yaml"]["sha256"]
+    (prefix / "blobs" / sha).unlink()
+    wipe(env)
+    durable.ensure_hydrated(ORG_A)
+    write(ORG_A, "workspaces/acme/new.yaml", "n\n")
+    assert durable.persist(ORG_A) == 3
+    wipe(env)
+    assert durable.ensure_hydrated(ORG_A) == 3
+    assert set(tree(ORG_A)) == {"workspaces/acme/workspace.yaml", "workspaces/acme/new.yaml"}
+
+
+@pytest.mark.parametrize("how", ["another bucket", "an emptied bucket"])
+def test_a_store_that_does_not_have_the_files_gets_all_of_them(env, monkeypatch, how):
+    write(ORG_A, "workspaces/acme/workspace.yaml", "w\n")
+    write(ORG_A, "workspaces/acme/ontology.yaml", "o\n")
+    durable.persist(ORG_A)
+    if how == "another bucket":
+        other = env.remote.parent / "other"
+        monkeypatch.setenv("IRONWRIGHT_STATE_URI", f"file://{other}")
+        durable.reset_store()
+    else:
+        shutil.rmtree(env.remote)
+    write(ORG_A, "workspaces/acme/ontology.yaml", "o2\n")
+    durable.persist(ORG_A)
+    wipe(env)
+    durable.ensure_hydrated(ORG_A)
+    assert {k: v[0] for k, v in tree(ORG_A).items()} == {
+        "workspaces/acme/workspace.yaml": b"w\n", "workspaces/acme/ontology.yaml": b"o2\n"}
+
+
+def test_a_file_that_goes_while_a_persist_walks_does_not_fail_it(env, monkeypatch):
+    kept = "workspaces/acme/workspace.yaml"
+    write(ORG_A, kept, "w\n")
+    going = write(ORG_A, "uploads/going.csv", "id\n")
+    real = durable._snapshot
+
+    def snap(path, dest):
+        going.unlink(missing_ok=True)
+        return real(path, dest)
+
+    monkeypatch.setattr(durable, "_snapshot", snap)
+    assert durable.persist(ORG_A) == 1
+    files = json.loads((org_prefix(env, ORG_A) / "manifest.json").read_text())["files"]
+    assert set(files) == {kept}
+
+
+def test_an_unfinished_upload_or_a_half_written_file_is_not_carried(env):
+    write(ORG_A, "uploads/abc.partial/half.csv", "id\n1")
+    write(ORG_A, "workspaces/acme/.policies.yaml.tmp", "half")
+    write(ORG_A, "workspaces/acme/.source_versions.lock", "")
+    write(ORG_A, "workspaces/acme/workspace.yaml", "w\n")
+    durable.persist(ORG_A)
+    files = json.loads((org_prefix(env, ORG_A) / "manifest.json").read_text())["files"]
+    assert set(files) == {"workspaces/acme/workspace.yaml", "workspaces/acme/.source_versions.lock"}
+
+
+def test_a_late_write_does_not_bring_a_deleted_org_back(env):
+    write(ORG_A, "workspaces/acme/workspace.yaml", "w\n")
+    durable.persist(ORG_A)
+    shutil.rmtree(config.tenant_dir(ORG_A))
+    durable.forget(ORG_A)
+    write(ORG_A, "ask/log.jsonl", "{}\n")
+    with pytest.raises(durable.Forgotten):
+        durable.persist(ORG_A)
+    durable.persist_quietly(ORG_A)
+    assert not org_prefix(env, ORG_A).exists()

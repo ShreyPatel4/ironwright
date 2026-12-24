@@ -101,7 +101,7 @@ class Worker:
         emit("job.started", **_job_fields(got))
         try:
             # The job owns its org until it has persisted: hydrate first, persist last.
-            with durable.job_scope(got["org_id"]):
+            with durable.job_scope(got["org_id"], got["kind"]):
                 log = _job_log(got["org_id"], job_id)
                 try:
                     handler = handlers.HANDLERS.get(got["kind"])

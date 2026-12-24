@@ -26,6 +26,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
+from .. import durable
 from ..config import (
     ORG_ID,
     UnsafePath,
@@ -715,6 +716,7 @@ def delete_org_data(org_id: str, now: float) -> dict[str, str]:
             # The lake first. The job's log is in the org's folder, and a failure here must still reach it.
             _remove_lake_prefix(org_id)
             _remove_files(org_id)
+            durable.forget(org_id)  # before the rows: they are what lets a failed run come back
             break
         except OSError:
             if wait is None:
