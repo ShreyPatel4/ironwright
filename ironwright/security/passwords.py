@@ -40,5 +40,7 @@ def check(password: str) -> None:
         raise Weak(f"a password needs at least {MIN_LENGTH} characters")
     if len(password) > MAX_LENGTH:
         raise Weak(f"a password can have at most {MAX_LENGTH} characters")
+    if len(set(password)) == 1:  # QA-05: twelve spaces is a held down key, not a password
+        raise Weak("that password is one character repeated; pick another")
     if is_breached(password):
         raise Weak("that password is on a list of breached passwords; pick another")

@@ -94,3 +94,9 @@ def test_no_password_in_the_repo_seeds_is_too_weak():
     """Scripts and tests that set a password must pass the policy themselves."""
     for pw in ("correct-horse-9", "correct horse battery", "seed-password-for-a-test", "a-new-password-1"):
         passwords.check(pw)
+
+
+@pytest.mark.parametrize("held", [" " * 12, "z" * 40])
+def test_one_key_held_down_is_refused(held):
+    with pytest.raises(passwords.Weak, match="repeated"):
+        passwords.check(held)

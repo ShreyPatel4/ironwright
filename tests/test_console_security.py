@@ -115,7 +115,7 @@ def test_a_reset_from_the_mailbox(browser, site):  # noqa: F811
     page.goto(link)
     page.get_by_label("new password").fill("qwerty123456")
     page.get_by_role("button", name="Save the password").click()
-    expect()(page.get_by_text("breached")).to_be_visible()
+    expect()(page.locator(".err", has_text="breached")).to_be_visible()
     page.get_by_label("new password").fill(NEW_PASSWORD)
     page.get_by_role("button", name="Save the password").click()
     expect()(page.get_by_test_id("reset-done")).to_be_visible()
