@@ -243,8 +243,14 @@ Limits, said plainly:
 - **A store that does not answer is a 503, never an older copy.** The previous generation is used only
   when a file of the current one is missing or does not match its hash, and that is logged as
   `durable.generation_broken`.
-- **Changing the bucket re-sends everything.** The disk remembers which store it wrote to. A new or
-  emptied one gets every file again at the next write.
+- **A new or emptied bucket gets every file again** at the org's next write.
+- **A bucket with other state for an org is refused.** If the disk came from one store and the new one
+  already has that org, its requests answer 503 and `durable.hydrate_failed` is logged with `Elsewhere`.
+  Nothing is written to either side. To take the bucket's copy, move `tenants/<org>` and
+  `.durable/<org>.*` off the disk. To keep the disk's, point `IRONWRIGHT_STATE_URI` at an empty prefix.
+- **A second instance cannot overwrite the first.** A disk that finds a newer generation it did not
+  commit stops persisting that org and logs `durable.persist_failed`. Two instances are still not
+  supported: the check is not atomic.
 - **An org deletion is done when the snapshot is gone.** If the store does not answer, the job fails and
   the org stays marked, so it can be run again.
 - **Cold start costs a download.** An org's first request on a fresh disk waits for its folder. A

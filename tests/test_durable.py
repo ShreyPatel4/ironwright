@@ -670,3 +670,88 @@ def test_a_late_write_does_not_bring_a_deleted_org_back(env):
         durable.persist(ORG_A)
     durable.persist_quietly(ORG_A)
     assert not org_prefix(env, ORG_A).exists()
+
+
+def _point_at(env, monkeypatch, name: str) -> Path:
+    monkeypatch.setenv("IRONWRIGHT_STATE_URI", f"file://{env.remote.parent / name}")
+    durable.reset_store()
+    return env.remote.parent / name
+
+
+def test_a_mistyped_bucket_then_the_right_one_loses_nothing(env, monkeypatch):
+    """A new disk, a typo in the address, someone looks and sees an empty org, the typo is fixed."""
+    for n in range(4):
+        write(ORG_A, f"uploads/{n}.csv", f"{n}\n")
+        durable.persist(ORG_A)
+    wipe(env)
+    _point_at(env, monkeypatch, "typo")
+    assert durable.ensure_hydrated(ORG_A) == 0
+    _point_at(env, monkeypatch, "state")
+    write(ORG_A, "log", "l\n")
+    assert durable.persist(ORG_A) == 5
+    wipe(env)
+    durable.ensure_hydrated(ORG_A)
+    assert set(tree(ORG_A)) == {"uploads/0.csv", "uploads/1.csv", "uploads/2.csv", "uploads/3.csv", "log"}
+
+
+def test_a_disk_with_state_from_another_store_never_writes_over_this_one(env, monkeypatch):
+    write(ORG_A, "uploads/0.csv", "0\n")
+    durable.persist(ORG_A)
+    good = {p: p.read_bytes() for p in org_prefix(env, ORG_A).rglob("*") if p.is_file()}
+    wipe(env)
+    _point_at(env, monkeypatch, "typo")
+    write(ORG_A, "log", "l\n")
+    assert durable.persist(ORG_A) == 1
+    _point_at(env, monkeypatch, "state")
+    for call in (durable.ensure_hydrated, durable.persist):
+        with pytest.raises(durable.Elsewhere):
+            call(ORG_A)
+    assert {p: p.read_bytes() for p in org_prefix(env, ORG_A).rglob("*") if p.is_file()} == good
+    assert set(tree(ORG_A)) == {"log"}, "and the disk keeps what it has"
+
+
+def test_a_disk_that_fell_behind_does_not_overwrite_the_newer_one(env, monkeypatch):
+    write(ORG_A, "a", "1\n")
+    durable.persist(ORG_A)
+    second = env.data.parent / "second"
+    monkeypatch.setenv("IRONWRIGHT_DATA", str(second))
+    durable.ensure_hydrated(ORG_A)
+    write(ORG_A, "b", "2\n")
+    assert durable.persist(ORG_A) == 2
+    monkeypatch.setenv("IRONWRIGHT_DATA", str(env.data))
+    write(ORG_A, "a", "3\n")
+    with pytest.raises(durable.Elsewhere):
+        durable.persist(ORG_A)
+    assert json.loads((org_prefix(env, ORG_A) / "manifest.json").read_text())["generation"] == 2
+
+
+def test_a_commit_that_stopped_before_the_marker_is_picked_up_again(env, monkeypatch):
+    write(ORG_A, "a", "1\n")
+    durable.persist(ORG_A)
+    write(ORG_A, "a", "2\n")
+    real = durable._write_marker
+    monkeypatch.setattr(durable, "_write_marker", lambda *a: (_ for _ in ()).throw(OSError("killed")))
+    with pytest.raises(OSError):
+        durable.persist(ORG_A)
+    monkeypatch.setattr(durable, "_write_marker", real)
+    write(ORG_A, "b", "3\n")
+    assert durable.persist(ORG_A) == 3
+    wipe(env)
+    assert durable.ensure_hydrated(ORG_A) == 3
+    assert {k: v[0] for k, v in tree(ORG_A).items()} == {"a": b"2\n", "b": b"3\n"}
+
+
+def test_a_full_send_waits_for_a_busy_store_instead_of_leaving_it_out(env, monkeypatch):
+    write(ORG_A, "a", "1\n")
+    _store_file(ORG_A).write_bytes(b"x")
+    durable.persist(ORG_A)
+    there = _point_at(env, monkeypatch, "fresh")
+    real = durable._snapshot
+    monkeypatch.setattr(durable, "_snapshot", lambda p, d: None if p.suffix == ".duckdb" else real(p, d))
+    with pytest.raises(durable.DurableError, match="busy"):
+        durable.persist(ORG_A)
+    assert not (there / "tenants" / ORG_A / "manifest.json").exists()
+    monkeypatch.setattr(durable, "_snapshot", real)
+    durable.persist(ORG_A)
+    files = json.loads((there / "tenants" / ORG_A / "manifest.json").read_text())["files"]
+    assert set(files) == {"a", "workspaces/acme/run/ontology.duckdb"}

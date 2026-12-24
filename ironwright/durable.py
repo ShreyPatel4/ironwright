@@ -83,6 +83,11 @@ class Unavailable(DurableError):
     known to be wrong with the snapshot, so the only right move is to try again."""
 
 
+class Elsewhere(DurableError):
+    """The store holds a state of this org that this disk did not come from. Writing would
+    destroy one of the two, and only a person can say which."""
+
+
 class Forgotten(DurableError):
     """This org was deleted. Nothing brings it back."""
 
@@ -235,19 +240,42 @@ def _gone(org_id: str) -> Path:
     return config.data_root() / ".durable" / f"{org_id}.gone"
 
 
-def _local_generation(org_id: str) -> int | None:
-    """Every request asks this, so it reads a few bytes, never the manifest."""
+def _store_tag() -> str:
+    return hashlib.sha256(str(config.state_uri()).encode()).hexdigest()[:16]
+
+
+def _disk_id() -> str:
+    """Names this disk in what it commits, so its own unfinished commit is not a stranger's."""
+    path = _state_dir() / "disk"
+    if not path.exists():
+        tmp = path.with_name(f"disk.{uuid.uuid4().hex}")
+        config.write_private(tmp, uuid.uuid4().hex)
+        with contextlib.suppress(FileExistsError):
+            os.link(tmp, path)  # the first of two processes wins, and both read the same id
+        tmp.unlink()
+    return path.read_text()
+
+
+def _on_disk(org_id: str) -> tuple[int, str] | None:
+    """The generation here, and the store it belongs to."""
     try:
-        return int(_generation_file(org_id).read_text())
+        gen, tag = _generation_file(org_id).read_text().split()
+        return int(gen), tag
     except FileNotFoundError:
         return None
 
 
+def _local_generation(org_id: str) -> int | None:
+    """Every request asks this, so it reads a few bytes, never the manifest. A generation that
+    belongs to another store says nothing about this one."""
+    found = _on_disk(org_id)
+    return found[0] if found and found[1] == _store_tag() else None
+
+
 def _write_marker(org_id: str, generation: int, manifest: dict[str, Any], index: dict[str, list]) -> None:
     """The full state first, the generation last: a disk with a .gen has a whole marker."""
-    for path, body in ((_marker(org_id), json.dumps({"generation": generation, "manifest": manifest, "index": index,
-                                                      "store": config.state_uri()})),
-                       (_state_dir() / f"{org_id}.gen", str(generation))):
+    for path, body in ((_marker(org_id), json.dumps({"generation": generation, "manifest": manifest, "index": index})),
+                       (_state_dir() / f"{org_id}.gen", f"{generation} {_store_tag()}")):
         tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}")
         config.write_private(tmp, body)
         os.replace(tmp, path)
@@ -365,7 +393,24 @@ def ensure_hydrated(org_id: str) -> int | None:
             return found
         if _gone(org_id).exists():
             raise Forgotten(f"org {org_id} was deleted")
+        elsewhere = _on_disk(org_id)
+        if elsewhere and elsewhere[0] > 0:
+            return _move_store(org_id, elsewhere[0])
         return _hydrate(org_id)
+
+
+def _move_store(org_id: str, generation: int) -> int:
+    """The store was changed under a disk that has state from the old one. A store that has
+    nothing for this org gets all of it at the next write. One that has something could be the
+    right store after a typo or the wrong one now, so neither side is touched."""
+    try:
+        there = store().get(_key(org_id, "manifest.json"))
+    except OSError as e:
+        raise Unavailable(f"object store did not answer: {type(e).__name__}") from e
+    if there is not None:
+        raise Elsewhere(f"org {org_id} has a snapshot in this store and other state on this disk")
+    _write_marker(org_id, generation, {}, {})
+    return generation
 
 
 def _hydrate(org_id: str) -> int:
@@ -462,25 +507,28 @@ def persist(org_id: str) -> int | None:
         ensure_hydrated(org_id)
         state = _read_marker(org_id) or {"generation": 0, "manifest": {}, "index": {}}
         gen = int(state["generation"])
-        remote = store().get(_key(org_id, "manifest.json"))
-        resend = bool(gen) and (state.get("store") != config.state_uri() or remote is None)
-        if resend:
-            # Another store than the one this disk last wrote to, or one that was emptied. What
-            # is here is the newest there is, and none of it can be assumed to be over there.
-            there = _check_manifest(org_id, remote)["generation"] if remote else 0
-            gen, state = max(gen, there), {"generation": gen, "manifest": {}, "index": {}}
+        raw = store().get(_key(org_id, "manifest.json"))
+        remote = _check_manifest(org_id, raw) if raw is not None else None
+        if remote and remote["generation"] > gen:
+            if remote.get("disk") != _disk_id():
+                raise Elsewhere(f"org {org_id} is at generation {remote['generation']} in the store and {gen} here")
+            # This disk committed it and stopped before it wrote that down.
+            gen, state = remote["generation"], {"manifest": remote, "index": state["index"]}
+        elif remote is None:  # emptied: nothing of what this disk sent can be assumed to be there
+            state = {"manifest": {}, "index": {}}
+        resend = gen > 0 and not state["manifest"]
         prev = state["manifest"].get("files", {}) if state["manifest"] else {}
         root = config.tenant_dir(org_id)
         if not root.exists():
             if prev:
                 raise DurableError(f"tenant folder for {org_id} is missing; forget() is the only way to drop an org")
             return gen
-        files, index = _scan(org_id, root, state["index"], prev)
+        files, index = _scan(org_id, root, state["index"], prev, resend)
         if files == prev and not resend:
             _write_marker(org_id, gen, state["manifest"], index)
             return gen
         manifest = {"version": MANIFEST_VERSION, "org_id": org_id, "generation": gen + 1,
-                    "at": round(time.time(), 3), "files": files}
+                    "at": round(time.time(), 3), "disk": _disk_id(), "files": files}
         _commit(org_id, manifest, prev)
         _write_marker(org_id, gen + 1, manifest, index)
         return gen + 1
@@ -501,18 +549,18 @@ def _commit(org_id: str, manifest: dict[str, Any], prev: dict[str, Any]) -> None
 
 
 def _scan(org_id: str, root: Path, index: dict[str, list],
-          prev: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list]]:
+          prev: dict[str, Any], resend: bool = False) -> tuple[dict[str, Any], dict[str, list]]:
     """Requests do not take the org lock, so a file can go while this walks: a refused upload
     is cleaned up, a source is replaced. It may have moved to a name already passed, so look
     once more. Gone twice is gone."""
-    files, new_index, moved = _scan_once(org_id, root, index, prev)
+    files, new_index, moved = _scan_once(org_id, root, index, prev, resend)
     if moved:
-        files, new_index, _ = _scan_once(org_id, root, {**index, **new_index}, prev)
+        files, new_index, _ = _scan_once(org_id, root, {**index, **new_index}, prev, resend)
     return files, new_index
 
 
 def _scan_once(org_id: str, root: Path, index: dict[str, list],
-               prev: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list], bool]:
+               prev: dict[str, Any], resend: bool) -> tuple[dict[str, Any], dict[str, list], bool]:
     s = store()
     known = {e["sha256"] for e in prev.values()}
     moved = False
@@ -549,6 +597,8 @@ def _scan_once(org_id: str, root: Path, index: dict[str, list],
             tmp = tmp_dir / f"snap-{uuid.uuid4().hex}"
             try:
                 sha = _snapshot(path, tmp)
+                if sha is None and resend:  # the store has no earlier copy to keep
+                    raise DurableError(f"{rel} is busy, and the store has nothing of this org yet")
                 if sha is None:  # a writer is mid-flight; keep what we had
                     if rel in prev:
                         files[rel] = prev[rel]
