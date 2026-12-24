@@ -1,5 +1,5 @@
 """The password policy (enterprise-security.md item 4): at least 12 characters and not on
-the breached list. No composition rules, which only push people to Password1!.
+the breached list, and not one character repeated. No other composition rules, which only push people to Password1!.
 
 The list is the top 100k from the NCSC's analysis of breached passwords, as published
 in SecLists (Passwords/Common-Credentials/100k-most-used-passwords-NCSC.txt, MIT

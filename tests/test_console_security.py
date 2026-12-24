@@ -225,3 +225,19 @@ def test_a_lost_phone_moves_to_a_new_one_with_a_recovery_code(browser, site):  #
     box.get_by_label("code from the app").fill(code_now(new))
     box.get_by_role("button", name="Turn it on").click()
     expect()(page.get_by_test_id("recovery-codes")).to_be_visible()
+
+
+def test_the_door_waits_for_the_cookie_to_go(browser, site):  # noqa: F811
+    """A door shown early is a lie: a reload would still be signed in."""
+    site.signup()
+    page = fresh(browser)
+    sign_in(page, site.base, "owner@acme.test")
+    expect()(page.get_by_text("sign out", exact=True)).to_be_visible()
+    held = []
+    page.route("**/auth/logout", lambda route: held.append(route))
+    page.get_by_text("sign out", exact=True).click()
+    page.wait_for_timeout(500)
+    assert held and page.get_by_role("button", name="Enter the console").count() == 0
+    held[0].continue_()
+    expect()(page.get_by_role("button", name="Enter the console")).to_be_visible()
+    assert cookie_session.token_of(page.context) is None

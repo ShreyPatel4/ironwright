@@ -214,6 +214,8 @@ def test_a_token_dies_the_moment_a_delete_is_asked_for(client, monkeypatch):
     assert gone.status_code == 202, gone.text
     assert service.pending_deletions() == [owner["org_id"]]
     assert client.get("/workspaces", headers=bearer(t)).status_code == 401
+    with store.engine().connect() as con:
+        assert not con.execute(sa.select(store.api_tokens)).all()
     # One made in the same moment is no better.
     late = tokens.create(owner["org_id"], "late", ["read", "run"], "user:x", auth._now())
     assert client.get("/jobs", headers=bearer(late)).status_code == 401
@@ -273,3 +275,24 @@ def test_act_request_passes_the_gate_and_reaches_the_handler(client, claims):
     without = make(client, claims, ["read"], name="reader")
     r = client.post("/workspaces/claims/actions/close_claim", headers=bearer(without), json={"params": {}})
     assert r.status_code == 403 and r.json()["detail"] == SCOPE_REFUSAL
+
+
+def test_a_refused_token_leaves_a_demo_pack_readable(meta_db):
+    """The refusal is a row in an audit log that every org's Training view reads."""
+    from ironwright.ontology.store import OntologyStore
+    from ironwright.packs import load_pack
+    from ironwright.platform_api import create_platform_app
+    from ironwright.tenancy import service
+    from ironwright.tenancy.models import DEV_ORG_ID
+
+    pack = load_pack("retail")
+    OntologyStore(pack.paths.ensure().ontology_db).con.close()
+    free = next(a for a, d in pack.ontology["actions"].items() if not d.get("requires_approval"))
+    service.seed_operator("op@a.example", PASSWORD, auth._now())  # makes the dev org
+    made = tokens.create(DEV_ORG_ID, "dev", ["act:request"], "user:x", auth._now())
+    with TestClient(create_platform_app(), raise_server_exceptions=False) as c:
+        r = c.post(f"/workspaces/retail/actions/{free}", headers=bearer(made), json={"params": {}})
+        assert r.status_code == 200 and r.json()["status"] == "denied", r.text
+        visitor = signup(c)
+        labels = c.get("/workspaces/retail/training/labels", headers=bearer(visitor))
+        assert labels.status_code == 200 and "without an approval" in labels.text, labels.text

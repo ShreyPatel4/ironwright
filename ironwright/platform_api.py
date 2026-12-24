@@ -578,14 +578,18 @@ def create_platform_app() -> FastAPI:
         actor = body.actor if auth_mod.dev_open() else c.principal
         pack = _serving_pack(name, c)
         if action not in (pack.ontology.get("actions") or {}):
-            raise HTTPException(404, f"no action named {action}; an owner or admin authors one first")
+            hint = "; an owner or admin authors one first" if pack.is_tenant else ""
+            raise HTTPException(404, f"no action named {action}{hint}")
         if auth_mod.is_service(actor) and not pack.ontology["actions"][action].get("requires_approval"):
-            why = "this action runs without an approval, so an API token cannot ask for it"
+            # The answer and the audit row have the shape of any other policy denial. Readers of
+            # the log expect it, and a 200 is what gets the row into the org's snapshot.
+            policy = {"allowed": False, "matched": [],
+                      "reason": "this action runs without an approval, so an API token cannot ask for it"}
             with _ontology(pack) as ont:
                 ont.store.audit(actor=actor, on_behalf_of=None, action=action, status="denied", params=body.params,
-                                objects=[], before=None, after=None, evidence=[], policy=why, approved_by=None,
+                                objects=[], before=None, after=None, evidence=[], policy=policy, approved_by=None,
                                 idempotency_key=None, action_run=None)
-            raise HTTPException(403, why)
+            return {"status": "denied", "policy": policy}
         with _ontology(pack) as ont:
             return ont.act(action, body.params, actor=actor,
                            # On a tenant workspace only the session says who is asking.

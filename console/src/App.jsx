@@ -185,14 +185,18 @@ export default function App() {
     setCsrf(null);
     setSession(null); setWsName(null); setView(null); setWelcome(true);
   }
+  // The door shows once the answer has cleared the cookie. Before that a reload would still
+  // be signed in. A server that says nothing gets five seconds.
+  function endSession() {
+    const enough = new Promise((done) => setTimeout(done, 5000));
+    Promise.race([api.logout().catch(() => {}), enough]).then(forget);
+  }
   function signOut() {
-    // The door shows once the answer has cleared the cookie. Before that a reload would
-    // still be signed in.
-    api.logout().catch(() => {}).finally(forget);
+    endSession();
   }
   // The org is gone and so is the session. Logout still clears the dead cookie.
   function orgGone() {
-    api.logout().catch(() => {}).finally(forget);
+    endSession();
   }
 
   // A mailed link opened in a tab that already shows the console changes only the hash.

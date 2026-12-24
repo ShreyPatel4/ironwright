@@ -126,8 +126,9 @@ class Lakehouse:
                 self._open(pack, p)
                 break
             except (DBAPIError, NamespaceAlreadyExistsError):
-                # A catalog that is locked or away fails slowly, and trying again only holds the request.
-                if attempt == 9 or time.monotonic() - began > 2:
+                # A catalog that is locked or away fails slowly, and trying on only holds the request. One
+                # more look is always worth it: a slow first open can lose the race too.
+                if attempt == 9 or (attempt and time.monotonic() - began > 2):
                     raise
                 time.sleep(0.02 * (attempt + 1))
 

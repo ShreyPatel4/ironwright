@@ -110,7 +110,7 @@ I ran the walk on main plus #47, #48 and #59, none of them landed yet. Same setu
 
 | What | Result |
 |---|---|
-| The walk | 10 passed, in two parts because the first hit my time limit after four. No server error in the log |
+| The walk | 10 passed, in two parts because the first hit my time limit after four. No server error in the log. I did not keep its output |
 | QA-03 #53 | Fixed. 120 reads on each of two demo packs, 12 at a time: 240 answers of 200 |
 | QA-04 #54 | Fixed in the app and the Worker, with tests. **Open through coconutlabs.org:** there the Worker sees Vercel until the site sends a shared key. Nothing ran behind a real proxy |
 | QA-05 #55 | Fixed. 12 characters, not on the breached list, not one character repeated. The field says "at least 12 characters" |
