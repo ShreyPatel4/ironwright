@@ -186,13 +186,13 @@ export default function App() {
     setSession(null); setWsName(null); setView(null); setWelcome(true);
   }
   function signOut() {
-    if (session) api.logout().catch(() => {});
-    forget();
+    // The door shows once the answer has cleared the cookie. Before that a reload would
+    // still be signed in.
+    api.logout().catch(() => {}).finally(forget);
   }
   // The org is gone and so is the session. Logout still clears the dead cookie.
   function orgGone() {
-    api.logout().catch(() => {});
-    forget();
+    api.logout().catch(() => {}).finally(forget);
   }
 
   // A mailed link opened in a tab that already shows the console changes only the hash.

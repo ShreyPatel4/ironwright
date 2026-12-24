@@ -120,12 +120,14 @@ class Lakehouse:
         # The catalog makes its tables and namespaces with a look first and then a write. Two
         # first opens at once, in this process or in the worker, can both see nothing there,
         # and one loses. When it looks again they exist.
+        began = time.monotonic()
         for attempt in range(10):
             try:
                 self._open(pack, p)
                 break
             except (DBAPIError, NamespaceAlreadyExistsError):
-                if attempt == 9:
+                # A catalog that is locked or away fails slowly, and trying again only holds the request.
+                if attempt == 9 or time.monotonic() - began > 2:
                     raise
                 time.sleep(0.02 * (attempt + 1))
 

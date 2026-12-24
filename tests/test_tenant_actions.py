@@ -723,3 +723,5 @@ def test_a_token_never_runs_an_action_that_needs_no_approval(client, ws):
                     json={"params": {"claim_id": claim["_id"], "status": "closed"}})
     assert r.status_code == 403 and "without an approval" in r.json()["detail"]
     assert len(history(client, ws, claim)) == 1
+    last = client.get(f"/workspaces/{SLUG}/audit?limit=1", headers=bearer(ws)).json()[0]
+    assert (last["action"], last["status"]) == (action, "denied") and last["actor"].startswith("service:")

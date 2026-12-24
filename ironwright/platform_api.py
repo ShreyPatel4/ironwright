@@ -577,10 +577,15 @@ def create_platform_app() -> FastAPI:
             c: CtxDep) -> dict[str, Any]:
         actor = body.actor if auth_mod.dev_open() else c.principal
         pack = _serving_pack(name, c)
-        if pack.is_tenant and action not in (pack.ontology.get("actions") or {}):
+        if action not in (pack.ontology.get("actions") or {}):
             raise HTTPException(404, f"no action named {action}; an owner or admin authors one first")
         if auth_mod.is_service(actor) and not pack.ontology["actions"][action].get("requires_approval"):
-            raise HTTPException(403, "this action runs without an approval, so an API token cannot ask for it")
+            why = "this action runs without an approval, so an API token cannot ask for it"
+            with _ontology(pack) as ont:
+                ont.store.audit(actor=actor, on_behalf_of=None, action=action, status="denied", params=body.params,
+                                objects=[], before=None, after=None, evidence=[], policy=why, approved_by=None,
+                                idempotency_key=None, action_run=None)
+            raise HTTPException(403, why)
         with _ontology(pack) as ont:
             return ont.act(action, body.params, actor=actor,
                            # On a tenant workspace only the session says who is asking.
@@ -779,7 +784,7 @@ def create_platform_app() -> FastAPI:
             # Generated policy files by bare name across every org, so it is never read here.
             return {"rules": orgpolicy_mod.tenant_rules(pack), "generated_rules": [], "actions": actions,
                     "note": "Default deny. These rules are the only ones that decide on this workspace, "
-                            "and the last one is the platform's: people can read. Your session sets "
+                            "and the last two are the platform's: people and API tokens can read. Your session sets "
                             "who you act as."}
         return {"rules": pack.policies.get("rules", []),
                 "generated_rules": orgpolicy_mod.active_rules(name),

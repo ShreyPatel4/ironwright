@@ -160,6 +160,9 @@ def test_a_store_that_cannot_be_read_still_lets_people_sign_out(hosted, monkeypa
         assert c.get("/uploads", headers=bearer(ann)).status_code == 503
         assert c.get("/auth/me", headers=bearer(ann)).status_code == 200
         assert c.post(f"/orgs/{ann['org_slug']}/switch", headers=bearer(ann)).status_code == 200
+        ann = c.post("/auth/login", json={"email": "ann@example.com", "password": PASSWORD}).json()
+        gone = c.post(f"/orgs/{ann['org_slug']}/delete", headers=bearer(ann), json={"confirm": ann["org_slug"]})
+        assert gone.status_code in (200, 202), gone.text
 
 
 def _cannot(org_id: str) -> None:

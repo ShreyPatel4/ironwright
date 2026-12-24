@@ -130,8 +130,8 @@ def ctx(request: Request) -> Ctx:
         raise HTTPException(403, MFA_FIRST)
     request.state.ctx = found
     # An account route reads no tenant file. If one org's snapshot cannot be read, its people
-    # still have to be able to sign out, or switch to an org that works.
-    if template and (template.startswith("/auth/") or template == "/orgs/{slug}/switch"):
+    # still have to be able to sign out, switch to an org that works, or delete the broken one.
+    if template and (template.startswith("/auth/") or template in ("/orgs/{slug}/switch", "/orgs/{slug}/delete")):
         return found
     durable.hydrate_for(request, found.org_id)  # a fresh disk gets this org back first
     return found

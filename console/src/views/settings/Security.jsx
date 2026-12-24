@@ -8,9 +8,9 @@ import { Err } from "../../components.jsx";
 const RANK = ["viewer", "member", "admin", "owner"];
 const SCOPES = [
   ["read", "read: every read outside settings"],
-  ["ask", "ask: Ask questions"],
+  ["ask", "ask: Ask questions on your own workspaces, not on the demo companies"],
   ["run", "run: start runs and jobs. Reading how they went needs read"],
-  ["act:request", "act:request: ask for an action, which someone else approves. Denied until the workspace policy permits the token"],
+  ["act:request", "act:request: ask for an action, which someone else approves. Denied until whoever runs this server adds a permit for it"],
 ];
 const when = (ts) => (ts ? new Date(ts * 1000).toISOString().slice(0, 16).replace("T", " ") : "never");
 const box = { background: "var(--bg-1)", border: "1px solid var(--rule)", borderRadius: "var(--rad)",

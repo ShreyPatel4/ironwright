@@ -83,3 +83,25 @@ def test_parallel_reads_of_a_demo_pack_all_answer(tmp_path, monkeypatch):
     with ThreadPoolExecutor(THREADS) as pool:
         got = Counter(pool.map(lambda p: client.get(p).status_code, paths))
     assert got == {200: len(paths)}
+
+
+def test_a_catalog_that_cannot_open_is_not_tried_for_long(tmp_path, monkeypatch):
+    import time
+
+    from sqlalchemy.exc import OperationalError
+
+    from ironwright.lake import Lakehouse
+    from ironwright.packs import load_pack
+
+    tried = []
+
+    def slow_failure(self, pack, p) -> None:
+        tried.append(1)
+        time.sleep(1.1)
+        raise OperationalError("select 1", {}, Exception("database is locked"))
+
+    monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path))
+    monkeypatch.setattr(Lakehouse, "_open", slow_failure)
+    with pytest.raises(OperationalError):
+        Lakehouse(load_pack("banking_aml"))
+    assert len(tried) == 2
