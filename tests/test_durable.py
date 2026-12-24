@@ -755,3 +755,44 @@ def test_a_full_send_waits_for_a_busy_store_instead_of_leaving_it_out(env, monke
     durable.persist(ORG_A)
     files = json.loads((there / "tenants" / ORG_A / "manifest.json").read_text())["files"]
     assert set(files) == {"a", "workspaces/acme/run/ontology.duckdb"}
+
+
+def test_a_disk_put_back_from_its_own_backup_does_not_overwrite_what_came_after(env):
+    for n in range(2):
+        write(ORG_A, f"uploads/{n}.csv", f"{n}\n")
+        durable.persist(ORG_A)
+    backup = env.data.parent / "backup"
+    shutil.copytree(env.data, backup)
+    for n in range(2, 5):
+        write(ORG_A, f"uploads/{n}.csv", f"{n}\n")
+        durable.persist(ORG_A)
+    shutil.rmtree(env.data)
+    shutil.copytree(backup, env.data)
+    write(ORG_A, "log", "l\n")
+    with pytest.raises(durable.Elsewhere):
+        durable.persist(ORG_A)
+    wipe(env)
+    assert durable.ensure_hydrated(ORG_A) == 5
+    assert set(tree(ORG_A)) == {f"uploads/{n}.csv" for n in range(5)}
+
+
+def test_a_look_around_during_a_typo_does_not_lock_the_org_out(env, monkeypatch):
+    for body in ("1\n", "2\n"):
+        write(ORG_A, "a", body)
+        durable.persist(ORG_A)
+    _point_at(env, monkeypatch, "typo")
+    assert durable.ensure_hydrated(ORG_A) == 2
+    _point_at(env, monkeypatch, "state")
+    assert durable.ensure_hydrated(ORG_A) == 2
+    write(ORG_A, "a", "3\n")
+    assert durable.persist(ORG_A) == 3
+
+
+def test_the_first_send_of_an_org_waits_for_a_busy_store_too(env, monkeypatch):
+    write(ORG_A, "a", "1\n")
+    _store_file(ORG_A).write_bytes(b"x")
+    real = durable._snapshot
+    monkeypatch.setattr(durable, "_snapshot", lambda p, d: None if p.suffix == ".duckdb" else real(p, d))
+    with pytest.raises(durable.DurableError, match="busy"):
+        durable.persist(ORG_A)
+    assert not (org_prefix(env, ORG_A) / "manifest.json").exists()

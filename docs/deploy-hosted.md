@@ -248,8 +248,8 @@ Limits, said plainly:
   already has that org, its requests answer 503 and `durable.hydrate_failed` is logged with `Elsewhere`.
   Nothing is written to either side. To take the bucket's copy, move `tenants/<org>` and
   `.durable/<org>.*` off the disk. To keep the disk's, point `IRONWRIGHT_STATE_URI` at an empty prefix.
-- **A second instance cannot overwrite the first.** A disk that finds a newer generation it did not
-  commit stops persisting that org and logs `durable.persist_failed`. Two instances are still not
+- **A disk that is behind does not overwrite what is ahead.** That is a second instance, or a volume put
+  back from a backup. A disk that finds a newer generation it did not commit stops persisting that org and logs `durable.persist_failed`. Two instances are still not
   supported: the check is not atomic.
 - **An org deletion is done when the snapshot is gone.** If the store does not answer, the job fails and
   the org stays marked, so it can be run again.
