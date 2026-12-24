@@ -25,6 +25,8 @@ export const START = [
   "ironwright worker & worker=$!",
   "ironwright serve-platform & api=$!",
   'wait -n "$worker" "$api"',
+  // One of the two is gone. The other may be in the middle of a job or a persist.
+  'trap "" TERM; kill 0; wait',
   "exit 1",
 ].join("\n");
 
@@ -88,6 +90,13 @@ function starting(request) {
                       { status: 503, headers: { ...headers, "content-type": "application/json" } });
 }
 
+// A container on its way down still counts as healthy, and @cloudflare/containers answers for it
+// with a plain 500 of its own instead of throwing. The app's own 500s are JSON and go through.
+async function isRuntimeError(answer) {
+  if (answer.status !== 500 || (answer.headers.get("content-type") || "").includes("json")) return false;
+  return (await answer.clone().text()).startsWith("Error proxying request to container");
+}
+
 // stub is the one container instance: getState(), wake(), fetch(request).
 export async function handle(request, stub, ctx) {
   let state = "stopped";
@@ -98,7 +107,8 @@ export async function handle(request, stub, ctx) {
     return secured(starting(request));
   }
   try {
-    return secured(await stub.fetch(request));
+    const answer = await stub.fetch(request);
+    return secured((await isRuntimeError(answer)) ? starting(request) : answer);
   } catch {
     return secured(starting(request));
   }

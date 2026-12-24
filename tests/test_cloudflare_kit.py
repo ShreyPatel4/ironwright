@@ -280,3 +280,23 @@ def test_the_settings_the_docs_offer_reach_the_container():
     for name in ("IRONWRIGHT_KILL_SWITCH", "IRONWRIGHT_LLM", "IRONWRIGHT_LLM_MODEL", "IRONWRIGHT_WORKERS",
                  "OTEL_EXPORTER_OTLP_ENDPOINT"):
         assert f'"{name}"' in src, f"{name} is set on the Worker but never reaches the container"
+
+
+def test_when_one_process_dies_the_other_still_finishes(tmp_path):
+    import os
+    import signal
+
+    stub = tmp_path / "ironwright"
+    stub.write_text(DRAINING.replace('  run) exit 0 ;;', '  run) exit 0 ;;\n  serve-platform) sleep 1; exit 7 ;;'))
+    stub.chmod(0o755)
+    log = tmp_path / "calls.log"
+    log.touch()
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "IRONWRIGHT_DATA": str(tmp_path), "IW_LOG": str(log)}
+    proc = subprocess.Popen([_bash5(), "-c", _start_script()], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert proc.wait(timeout=30) == 1
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    assert log.read_text().splitlines() == ["worker up", "worker asked", "worker drained"]

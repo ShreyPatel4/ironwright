@@ -24,6 +24,17 @@ const page = (path, accept = "text/html") =>
 const cases = [];
 const test = (name, fn) => cases.push([name, fn]);
 
+test("a container going down is a starting page, and the app's own 500 is the app's", async () => {
+  const gone = await handle(page("/console/"), fakeStub("healthy", () =>
+    new Response("Error proxying request to container: gone", { status: 500 })), ctx());
+  assert.equal(gone.status, 503);
+  assert.equal(gone.headers.get("retry-after"), String(STARTING_RETRY_SECONDS));
+  const own = await handle(page("/workspaces"), fakeStub("healthy", () =>
+    Response.json({ detail: "internal error" }, { status: 500 })), ctx());
+  assert.equal(own.status, 500);
+  assert.equal((await own.json()).detail, "internal error");
+});
+
 test("a healthy container gets the request as it came, prefix and all", async () => {
   const stub = fakeStub("healthy");
   const r = await handle(page("/projects/ironwright/app/console/assets/a.js?v=1"), stub, ctx());

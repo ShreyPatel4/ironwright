@@ -22,7 +22,8 @@ tenant files on R2, Neon keeps the metadata, and the demo packs are rebuilt from
 The container sleeps after an hour idle. The next visitor sees a calm "starting up" page that
 checks again every few seconds, until the demo packs are built. That took 40 seconds on four fast
 cores with a local lake, so expect longer here. A build that has not finished after four minutes is
-stopped, and the product opens without the packs it did not reach.
+stopped, and the product opens without the packs it did not reach. Time the first deploy before
+linking to it: if the build needs more than that here, retail and supply_chain never appear.
 
 ## The checklist, in order
 
@@ -59,7 +60,9 @@ Everything below runs from `deploy/cloudflare/` on my laptop. Nothing here is au
    `https://ironwright-platform.shrey77-wrk.workers.dev`.
 7. **The first account.** Nobody can sign up in invite mode, so the first login is made by hand, from
    the repo root, with the same Neon string: `IRONWRIGHT_DB_URL=... ironwright auth-set`. It asks for an
-   email and a password. I have not run this against Neon.
+   email and a password. I have not run this against Neon. This login is the operator's: it owns the
+   dev org, which has no quotas and can write to the demo packs. Never invite a customer from it. There
+   is no way yet to make a customer's own org while signups are by invite. That is still to be built.
 8. **The site.** Apply `coconutlabs-site.patch` in the coconutlabs-site checkout
    (`git apply --check` first), run its gates (`npm run test:all`), and push it the way that repo
    ships. That adds the two rewrites and the "Try it" link.
