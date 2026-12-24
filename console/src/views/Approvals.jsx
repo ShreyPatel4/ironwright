@@ -29,8 +29,8 @@ export default function Approvals({ ws }) {
 
   const load = useCallback(() => {
     api.approvals(ws.name).then(setPending).catch(setErr);
-    api.escalations(ws.name).then(setEscs).catch(() => setEscs([]));
-  }, [ws.name]);
+    if (!tenant) api.escalations(ws.name).then(setEscs).catch(() => setEscs([]));
+  }, [ws.name, tenant]);
   useEffect(() => { setLast(null); setErr(null); load(); }, [load]);
 
   async function decide(seq, decision) {
@@ -102,6 +102,7 @@ export default function Approvals({ ws }) {
         </table></div>
       )}
 
+      {!tenant && (<>
       <h3>Escalations</h3>
       <p className="note">A denial raised to the owning role. A grant becomes a narrow policy
         rule for that principal, that action, that object, consulted by every serving decision
@@ -135,6 +136,7 @@ export default function Approvals({ ws }) {
           </tbody>
         </table></div>
       )}
+      </>)}
     </>
   );
 }

@@ -790,7 +790,7 @@ def create_platform_app() -> FastAPI:
 
     @app.get("/workspaces/{name}/governance")
     def governance(name: str, c: CtxDep) -> dict[str, Any]:
-        pack = workspace_pack(name, c)
+        pack = _serving_pack(name, c)
         actions = {
             a: {"requires_approval": bool(d.get("requires_approval")),
                 "approver_roles": d.get("approver_roles", []),
@@ -815,6 +815,8 @@ def create_platform_app() -> FastAPI:
     def governance_check(name: str, body: PolicyCheckBody, c: CtxDep) -> dict[str, Any]:
         pack = workspace_pack(name, c)
         env = {"now": _utcnow(), "principal": body.principal, **body.env}
+        if pack.is_tenant:  # a tenant's permit reads the role, so use the one this org holds, not the body's
+            env["role"] = _requester_role(c, body.principal)
         decision = orgpolicy_mod.live_engine(name, pack=pack).authorize(body.principal, body.action, env)
         return {"principal": body.principal, "action": body.action,
                 "decision": decision.to_dict()}

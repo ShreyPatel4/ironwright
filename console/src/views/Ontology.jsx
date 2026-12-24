@@ -111,7 +111,7 @@ export default function Ontology({ ws }) {
                     <span className={`badge ${a.allowed ? "ok" : "bad"}`} title={a.reason}>
                       {a.action}{a.allowed ? (a.requires_approval ? " · needs approval" : "") : " · denied"}
                     </span>
-                    {!a.allowed && !ws.read_only && (
+                    {!a.allowed && !ws.read_only && ws.kind !== "workspace" && (
                       <button className="linklike" onClick={() => escalate(a)}
                               style={{ marginLeft: 4 }}
                               title="raise this exact denial to the owning role">escalate</button>
@@ -136,8 +136,10 @@ export default function Ontology({ ws }) {
                 </p>
               )}
               <p className="note">Derived from live policy dry-runs for your identity against
-                this object, grants and generated policy included; a denied action shows its
-                rule on hover and can be escalated to the owning role from here.</p>
+                this object{ws.kind === "workspace"
+                  ? ". A denied action shows its rule on hover. An owner or admin decides who may ask."
+                  : ", grants and generated policy included; a denied action shows its rule on hover and can be "
+                    + "escalated to the owning role from here."}</p>
 
               <h3>Audit trail on this object</h3>
               {(detail._trail ?? []).length === 0

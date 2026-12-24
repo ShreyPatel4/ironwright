@@ -53,11 +53,11 @@ const PACK_GROUPS = [
   ["GOVERN", ["governance", "principals"]],
 ];
 const ORG_GROUPS = [["MAP", ["platform"]], ["ORGANIZATION", ["organization", "orgpolicy"]]];
-// A workspace from your own files has no agents and no actions yet (contract 3), so these
-// three views have nothing to show. The rail says that instead of opening them to an error.
-const TENANT_HIDDEN = new Set(["agents", "training", "approvals"]);
-const TENANT_HIDDEN_REASON = "Agents, Training and Approvals are hidden here. "
-  + "Your own workspace has no agents or actions yet.";
+// A workspace from your own files has no agents yet (contract 3), so these two views have
+// nothing to show. The rail says that instead of opening them to an error. Approvals stays:
+// an action you accept in the wizard waits there for a second person.
+const TENANT_HIDDEN = new Set(["agents", "training"]);
+const TENANT_HIDDEN_REASON = "Agents and Training are hidden here. Your own workspace has no agents yet.";
 const TENANT_GROUPS = PACK_GROUPS.map(([g, keys]) => [g, keys.filter((k) => !TENANT_HIDDEN.has(k))]);
 const groupsFor = (kind) => (kind === "organization" ? ORG_GROUPS : kind === "workspace" ? TENANT_GROUPS : PACK_GROUPS);
 

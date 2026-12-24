@@ -5,7 +5,11 @@ action, request it as a member, and decide it as an owner. No stubs.
 """
 from __future__ import annotations
 
+import io
+import zipfile
+
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from test_silver_journey import (
     PASSWORD,
@@ -330,6 +334,45 @@ def test_ask_offers_nothing_when_the_question_matches_no_action(client, ws):
                       json={"question": f"Get claim {claim['_id']}: how much is it?"}).json()
     assert ans["status"] == "answered", ans
     assert ans["offers"] == []
+
+
+def test_governance_lists_the_accepted_action_and_who_approves(client, ws):
+    draft = authored(client, ws)
+    got = client.get(f"/workspaces/{SLUG}/governance", headers=bearer(ws))
+    assert got.status_code == 200, got.text
+    assert got.json()["actions"][draft["name"]]["requires_approval"] is True
+    assert got.json()["actions"][draft["name"]]["approver_roles"] == ["owner", "admin"]
+    assert draft["policy_rule"]["id"] in [r["id"] for r in got.json()["rules"]]
+
+
+def test_the_governance_dry_run_gives_the_answer_the_action_would_get(client, ws):
+    draft = authored(client, ws)
+    member, viewer = join_as(client, ws, "mo", "member"), join_as(client, ws, "vi", "viewer")
+
+    def allowed(principal: str, **env) -> bool:
+        r = client.post(f"/workspaces/{SLUG}/governance/check", headers=bearer(ws),
+                        json={"principal": principal, "action": f"action:{draft['name']}", "env": env})
+        assert r.status_code == 200, r.text
+        return r.json()["decision"]["allowed"]
+
+    assert allowed(f"user:{member['user_id']}") is True
+    assert allowed(f"user:{viewer['user_id']}") is False
+    assert allowed("user:nobody") is False
+    # The role is the one the org holds, so a body cannot claim another.
+    assert allowed(f"user:{viewer['user_id']}", role="owner") is False
+
+
+def test_an_export_carries_the_accepted_actions(client, ws):
+    """policies.yaml goes out with a permit in it, so the action it permits goes too."""
+    draft = authored(client, ws)
+    r = client.post(f"/orgs/{ws['org_slug']}/exports", headers=bearer(ws))
+    assert r.status_code in (200, 202), r.text
+    work(ws["org_id"], r.json()["id"])
+    got = client.get(f"/orgs/{ws['org_slug']}/exports/{r.json()['id']}/download", headers=bearer(ws))
+    assert got.status_code == 200, got.text
+    with zipfile.ZipFile(io.BytesIO(got.content)) as z:
+        stored = yaml.safe_load(z.read(f"workspaces/{SLUG}/actions.yaml"))
+    assert [a["name"] for a in stored["actions"]] == [draft["name"]]
 
 
 # ---------------------------------------------------------------- another org

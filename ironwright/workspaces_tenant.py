@@ -11,7 +11,8 @@ What the tenant can write is narrower than what a shipped pack can, on purpose:
               the audit connection in lake.write_wap has no external access lock.
   SQL         one SELECT, and it only ever runs on lake.connect, which is locked.
   ontology    objects and links. No functions (they run on the unlocked ontology
-              store connection) and no actions yet.
+              store connection) and no actions. Those are choices in
+              actions.yaml, see ontology/actions_propose.py.
 
 The run carries structural and reconciliation checks only. There is no ground
 truth here, so identity and agent evals would pass with nothing to compare.
