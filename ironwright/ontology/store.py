@@ -34,6 +34,9 @@ create table if not exists links (link_type varchar, from_type varchar, from_id 
 create table if not exists idempotency (key varchar primary key, action_run varchar, result json, ts double);
 create table if not exists outbox (id varchar primary key, action_run varchar, system varchar, payload json,
   status varchar, attempts integer, created double, updated double, last_error varchar);
+create table if not exists built_keys (type varchar, system varchar, key_column varchar, fields varchar);
+create table if not exists applied_edits (seq bigint, action_run varchar, actor varchar, type varchar,
+  source_keys varchar, set_props varchar, file_props varchar);
 create table if not exists audit_log (seq integer, ts double, actor varchar, on_behalf_of varchar,
   action varchar, status varchar, params varchar, objects varchar, before varchar, after varchar, evidence varchar,
   policy varchar, approved_by varchar, idempotency_key varchar, action_run varchar, prev_hash varchar, hash varchar);
@@ -56,11 +59,11 @@ class OntologyStore:
                              "(select id from crosswalk where type = t and system = s and source_key = k limit 1)")
 
     def reset(self) -> None:
-        for t in ("objects", "object_history", "crosswalk", "merge_log", "review_queue", "links"):
+        for t in ("objects", "object_history", "crosswalk", "merge_log", "review_queue", "links", "built_keys"):
             self.con.execute(f"delete from {t}")
 
     def reset_runtime(self) -> None:
-        for t in ("idempotency", "outbox", "audit_log"):
+        for t in ("idempotency", "outbox", "audit_log", "applied_edits"):
             self.con.execute(f"delete from {t}")
 
     def bulk(self, table: str, rows: list[list[Any]]) -> None:
@@ -134,6 +137,40 @@ class OntologyStore:
             "select link_type, 'out' dir, to_type, to_id, props from links where from_id = ? union all "
             "select link_type, 'in' dir, from_type, from_id, props from links where to_id = ?", [id_, id_]).fetchall()
         return [{"link": r[0], "direction": r[1], "type": r[2], "id": r[3], "props": json.loads(r[4] or "{}")} for r in rows]
+
+    # ----- edits a rebuild puts back -----
+    def built_from(self, type_: str, system: str, key_column: str, fields: list[str]) -> None:
+        """How the build that made these objects read one source. The spec can move on before
+        the next build does, so an edit is recorded against this and never against the spec."""
+        self.con.execute("insert into built_keys values (?, ?, ?, ?)", [type_, system, key_column, _j(fields)])
+
+    def source_keys(self) -> dict[tuple[str, str], list[tuple[str, str, str]]]:
+        """(type, id) to every (system, key column, key) it was built from. The column is part
+        of the identity: ticket 2 and queue number 2 are different rows."""
+        out: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        for t, i, system, column, key in self.con.execute(
+                "select x.type, x.id, x.system, b.key_column, x.source_key from crosswalk x "
+                "join built_keys b on b.type = x.type and b.system = x.system").fetchall():
+            out.setdefault((t, i), []).append((system, column, key))
+        return out
+
+    def record_edit(self, type_: str, id_: str, actor: str, action_run: str, props: dict[str, Any]) -> None:
+        """Kept outside what reset() clears, with all it takes to find the object again after
+        its type, and so its id, has changed."""
+        keys = self.con.execute(
+            "select x.system, b.key_column, x.source_key from crosswalk x join built_keys b "
+            "on b.type = x.type and b.system = x.system where x.type = ? and x.id = ?", [type_, id_]).fetchall()
+        fields = {f for (raw,) in self.con.execute("select fields from built_keys where type = ?", [type_]).fetchall()
+                  for f in json.loads(raw)}
+        self.con.execute("insert into applied_edits select coalesce(max(seq), 0) + 1, ?, ?, ?, ?, ?, ? from applied_edits",
+                         [action_run, actor, type_, _j(keys), _j(props), _j(sorted(fields & set(props)))])
+
+    def edits(self) -> list[dict[str, Any]]:
+        return [{"action_run": r, "actor": a, "type": t, "keys": [tuple(k) for k in json.loads(k_)],
+                 "props": json.loads(p), "file_props": set(json.loads(f))}
+                for r, a, t, k_, p, f in self.con.execute(
+                    "select action_run, actor, type, source_keys, set_props, file_props "
+                    "from applied_edits order by seq").fetchall()]
 
     # ----- audit (append only, hash chained so tampering is detectable) -----
     AUDIT_COLS = ["seq", "ts", "actor", "on_behalf_of", "action", "status", "params", "objects", "before",

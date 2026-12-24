@@ -6,6 +6,7 @@ action, request it as a member, and decide it as an owner. No stubs.
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -23,8 +24,10 @@ from test_silver_journey import (
     work,
 )
 
+from ironwright import workspaces_tenant
 from ironwright.config import tenant_dir
 from ironwright.ontology import actions_propose
+from ironwright.ontology.store import OntologyStore
 from ironwright.platform_api import NOT_FOUND, create_platform_app
 
 ACTIONS = f"/workspaces/{SLUG}/actions"
@@ -465,6 +468,69 @@ def test_an_applied_action_follows_an_object_whose_type_was_renamed(client, ws, 
         [mine] = [o for o in rows if o.get("note")]
         assert (mine["status"], mine["note"], mine["_title"]) == ("closed", "called them", claim["_title"])
         start(client, ws, "run")
+
+
+def test_an_applied_action_never_lands_on_another_row_when_the_key_changes(client, owner, tmp_path):
+    """Two whole number keys that run opposite ways, so key 2 in one is row 11 in the other."""
+    f = tmp_path / "tickets.csv"
+    f.write_text("ticket_id,queue_no,subject,status\n"
+                 + "".join(f"{i},{13 - i},subject {i},open\n" for i in range(1, 13)))
+    upload_id, proposal = profiled(client, owner, [f])
+    created(client, owner, upload_id, proposal)
+    start(client, owner, "run")
+    _reaccept(client, owner, [])
+
+    def state() -> dict[str, str]:
+        rows = client.get(f"/workspaces/{SLUG}/objects/Ticket", headers=bearer(owner)).json()
+        return {o["subject"]: o["status"] for o in rows if o["status"] != "open"}
+
+    draft = authored(client, owner, object_type="Ticket", requires_approval=False)
+    rows = client.get(f"/workspaces/{SLUG}/objects/Ticket", headers=bearer(owner)).json()
+    [two] = [o for o in rows if o["subject"] == "subject 2"]
+    r = client.post(f"{ACTIONS}/{draft['name']}", headers=bearer(owner),
+                    json={"params": {"ticket_id": two["_id"], "status": "closed"}})
+    assert r.json()["status"] == "applied" and state() == {"subject 2": "closed"}
+    spec = yaml.safe_load((tenant_dir(owner["org_id"]) / "workspaces" / SLUG / "ontology.yaml").read_text())
+    key = spec["object_types"]["Ticket"]["sources"][0]["key"]
+    other = {"ticket_id": "queue_no", "queue_no": "ticket_id"}[key]
+    _reaccept(client, owner, [{"op": "set_key", "object": "Ticket", "key": other}])
+    assert state() == {}, "no row under the new key is known to be that one, so none is changed"
+    log = (tenant_dir(owner["org_id"]) / "workspaces" / SLUG).rglob("ontology.json")
+    assert [json.loads(p.read_text())["edits_with_no_place"] for p in log if "reports" in str(p)] == [1]
+    _reaccept(client, owner, [{"op": "set_key", "object": "Ticket", "key": key}])
+    assert state() == {"subject 2": "closed"}
+
+
+def test_the_latest_note_wins_across_a_rename(client, ws):
+    note = authored(client, ws, template="add_note", values=None, requires_approval=False)
+    claim = a_claim(client, ws)
+    client.post(f"{ACTIONS}/{note['name']}", headers=bearer(ws),
+                json={"params": {"claim_id": claim["_id"], "note": "FIRST"}})
+    _reaccept(client, ws, [{"op": "rename_object", "object": "Claim", "to": "Case"}])
+    again = authored(client, ws, template="add_note", values=None, requires_approval=False, object_type="Case")
+
+    def noted() -> list[dict]:
+        rows = client.get(f"/workspaces/{SLUG}/objects/Case", headers=bearer(ws)).json()
+        return [o for o in rows if o.get("note")]
+
+    [mine] = noted()
+    client.post(f"{ACTIONS}/{again['name']}", headers=bearer(ws),
+                json={"params": {"case_id": mine["_id"], "note": "SECOND"}})
+    start(client, ws, "run")
+    assert [o["note"] for o in noted()] == ["SECOND"]
+
+
+def test_an_applied_action_outlives_a_build_that_died_halfway(client, ws):
+    draft = authored(client, ws, requires_approval=False)
+    claim = a_claim(client, ws)
+    assert claim["status"] == "open"
+    request(client, ws, draft["name"], claim)
+    store = OntologyStore(workspaces_tenant.load_workspace(ws["org_id"], SLUG).paths.ontology_db)
+    store.reset()  # what a build does first, and then nothing else
+    store.con.close()
+    _reaccept(client, ws, [{"op": "rename_object", "object": "Claim", "to": "Case"}])
+    rows = client.get(f"/workspaces/{SLUG}/objects/Case", headers=bearer(ws)).json()
+    assert [o["status"] for o in rows if o["_title"] == claim["_title"]] == ["closed"]
 
 
 def test_a_property_someone_dropped_does_not_come_back_with_an_edit(client, ws):

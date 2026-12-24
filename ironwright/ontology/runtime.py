@@ -256,6 +256,8 @@ class Ontology:
                 if "_prov" in obj:
                     new["_prov"] = obj["_prov"]
                 self.store.upsert(t, oid, new, obj.get("_title", oid), changed_by=actor, action_run=run_id)
+                if self.pack.is_tenant:  # a run builds objects again from the files, and puts this back
+                    self.store.record_edit(t, oid, actor, run_id, {p: new[p] for p in ed["set"]})
                 after[oid] = new
                 touched.append({"type": t, "id": oid})
             created = None
