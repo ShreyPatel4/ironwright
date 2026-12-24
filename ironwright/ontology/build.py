@@ -72,10 +72,40 @@ def _sim(a: str, b: str) -> float:
     return max(s1, s2)
 
 
+def _applied_edits(store: OntologyStore) -> list[tuple[str, str, str, str, dict[str, Any]]]:
+    """What governed actions changed, oldest first, read off the audit log: the one record
+    of them a rebuild does not clear. Only the properties an action changed, never the rest."""
+    out = []
+    for actor, run, objects, before, after in store.con.execute(
+            "select actor, action_run, objects, before, after from audit_log "
+            "where status = 'applied' and action_run is not null order by seq").fetchall():
+        old, new = json.loads(before or "null") or {}, json.loads(after or "null") or {}
+        for o in json.loads(objects or "null") or []:
+            was, now = old.get(o["id"], {}), new.get(o["id"], {})
+            changed = {k: v for k, v in now.items() if not k.startswith("_") and was.get(k) != v}
+            if changed:
+                out.append((o["type"], o["id"], actor, run, changed))
+    return out
+
+
+def _reapply(store: OntologyStore, edits: list[tuple[str, str, str, str, dict[str, Any]]]) -> int:
+    """A person approved these, so a load from the source files does not undo them. An object
+    the files no longer hold is skipped. Each one is a version again, under who asked for it."""
+    done = 0
+    for type_, id_, actor, run, changed in edits:
+        obj = store.get(type_, id_)
+        if obj is None:
+            continue
+        store.upsert(type_, id_, {**obj, **changed}, obj["_title"], changed_by=actor, action_run=run)
+        done += 1
+    return done
+
+
 def build_ontology(pack: Pack, tracer: Tracer) -> dict[str, Any]:
     ont = pack.ontology
     lake = Lakehouse(pack)
     store = OntologyStore(pack.paths.ontology_db)
+    edits = _applied_edits(store) if pack.is_tenant else []
     store.reset()
     con = lake.connect()
     report: dict[str, Any] = {"object_types": {}, "links": {}}
@@ -215,6 +245,8 @@ def build_ontology(pack: Pack, tracer: Tracer) -> dict[str, Any]:
                     store.bulk("links", link_rows)
                 sp.set(links=made, orphans=orphans)
                 report["links"][lname] = {"links": made, "orphans": orphans}
+    if pack.is_tenant:
+        report["reapplied_edits"] = _reapply(store, edits)
     report["stats"] = store.stats()
     store.con.close()
     return report

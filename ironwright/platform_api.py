@@ -10,8 +10,10 @@ needs no pool.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import pathlib
+import uuid
 from collections.abc import Iterator
 from typing import Annotated, Any
 
@@ -58,6 +60,7 @@ from .tenancy.models import at_least
 from .tenancy.routes_admin import router as admin_router
 from .tenancy.routes_settings import router as settings_router
 from .tracing import Tracer
+from .workspaces_tenant import governed_lock
 
 
 class RunBody(BaseModel):
@@ -288,6 +291,25 @@ def _serving_pack(name: str, c: Ctx):
     return actions_mod.servable(pack) if pack.is_tenant else pack
 
 
+def _request_key(pack, actor: str, action: str, body: ActionBody) -> str | None:
+    """The key a request replays under. decide() signs with approval-<seq>, so no caller may
+    send one. On a tenant workspace a caller's key is theirs alone, for this action and these
+    params, and no key means a new request: setting a status back again is not a replay."""
+    key = body.idempotency_key
+    if key and key.startswith("approval-"):
+        raise HTTPException(422, "idempotency_key: a key cannot start with approval-")
+    if not pack.is_tenant:
+        return key
+    if not key:
+        return f"request:{uuid.uuid4().hex}"
+    said = json.dumps([actor, action, key, body.params], sort_keys=True)
+    return f"client:{hashlib.sha256(said.encode()).hexdigest()}"
+
+
+def _deciding(pack):
+    return governed_lock(pack.dir) if pack.is_tenant else contextlib.nullcontext()
+
+
 def _requester_role(c: Ctx, actor: str) -> str | None:
     """The role the requester holds now, in this org. Gone from the org means no role."""
     if not actor.startswith("user:"):
@@ -325,21 +347,22 @@ def _ontology(pack, traced: bool = True) -> Iterator[Ontology]:
 
 
 def _pending_approvals(ont: Ontology) -> list[dict[str, Any]]:
-    """needs_approval rows with no LATER applied or denied row for the same
-    action and params. Seq order matters: an earlier settlement must not
+    """needs_approval rows with no LATER applied row, and no later denial someone
+    signed, for the same action and params. A denial the policy gave to another
+    caller carries no approver, and it settles nothing. Seq order matters: an earlier settlement must not
     swallow a re-request of the same action, or the new request can never be
     decided. The audit log is the only source of truth here."""
     rows = ont.store.con.execute(
-        "select seq, actor, action, status, params from audit_log order by seq"
+        "select seq, actor, action, status, params, approved_by from audit_log order by seq"
     ).fetchall()
     settled: dict[tuple[str, str], int] = {}
     pending: dict[tuple[str, str], dict[str, Any]] = {}
-    for seq, actor, action, status, params in rows:
+    for seq, actor, action, status, params, approved_by in rows:
         key = (action, params or "null")
         if status == "needs_approval":
             pending[key] = {"seq": seq, "actor": actor, "action": action,
                             "params": json.loads(params) if params else {}}
-        elif status in ("applied", "applied_pending_sync", "denied"):
+        elif status in ("applied", "applied_pending_sync") or (status == "denied" and approved_by):
             settled[key] = seq
     return [p for k, p in pending.items() if settled.get(k, -1) < p["seq"]]
 
@@ -574,7 +597,7 @@ def create_platform_app() -> FastAPI:
             raise HTTPException(422, "approved_by: say who decides")
         if auth_mod.is_agent(approver) and not auth_mod.dev_open():
             raise HTTPException(422, "an agent cannot sign a decision")
-        with _ontology(pack) as ont:
+        with _deciding(pack), _ontology(pack) as ont:
             row = next((p for p in _pending_approvals(ont) if p["seq"] == seq), None)
             if row is None:
                 raise HTTPException(404, f"no pending approval with seq {seq}")
@@ -589,6 +612,9 @@ def create_platform_app() -> FastAPI:
                                 approved_by=approver, idempotency_key=None,
                                 action_run=None)
                 return {"status": "denied", "seq": seq}
+            if row["action"] not in (ont.spec.get("actions") or {}):
+                raise HTTPException(409, f"{row['action']} is no longer an action here, so it cannot run; deny it "
+                                         "to clear the request")
             # A fresh idempotency key per approval row: the default key is
             # action+params, so approving a re-request would otherwise replay
             # the earlier run's cached result instead of executing.
@@ -606,8 +632,9 @@ def create_platform_app() -> FastAPI:
             raise HTTPException(404, f"no action named {action}; an owner or admin authors one first")
         with _ontology(pack) as ont:
             return ont.act(action, body.params, actor=actor,
-                           on_behalf_of=body.on_behalf_of,
-                           idempotency_key=body.idempotency_key,
+                           # On a tenant workspace only the session says who is asking.
+                           on_behalf_of=None if pack.is_tenant else body.on_behalf_of,
+                           idempotency_key=_request_key(pack, actor, action, body),
                            context={"role": c.role} if pack.is_tenant else None)
 
     @app.get("/workspaces/{name}/audit/verify")

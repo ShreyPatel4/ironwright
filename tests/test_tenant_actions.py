@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import yaml
@@ -22,6 +23,8 @@ from test_silver_journey import (
     work,
 )
 
+from ironwright.config import tenant_dir
+from ironwright.ontology import actions_propose
 from ironwright.platform_api import NOT_FOUND, create_platform_app
 
 ACTIONS = f"/workspaces/{SLUG}/actions"
@@ -373,6 +376,149 @@ def test_an_export_carries_the_accepted_actions(client, ws):
     with zipfile.ZipFile(io.BytesIO(got.content)) as z:
         stored = yaml.safe_load(z.read(f"workspaces/{SLUG}/actions.yaml"))
     assert [a["name"] for a in stored["actions"]] == [draft["name"]]
+
+
+def test_a_caller_cannot_plant_the_key_an_approval_will_use(client, ws):
+    """decide() runs under approval-<seq>. A member who could store a result under that key
+    first would turn someone's approval into a replay that says applied and changes nothing."""
+    draft = authored(client, ws)
+    note = authored(client, ws, template="add_note", values=None, requires_approval=False)
+    planter, asker = join_as(client, ws, "mo", "member"), join_as(client, ws, "di", "member")
+    claim = a_claim(client, ws)
+    refused = client.post(f"{ACTIONS}/{note['name']}", headers=bearer(planter), json={
+        "params": {"claim_id": claim["_id"], "note": "x"}, "idempotency_key": "approval-7"})
+    assert refused.status_code == 422, refused.text
+    request(client, asker, draft["name"], claim)
+    [row] = pending(client, ws)
+    done = decide(client, ws, row["seq"]).json()
+    assert done["result"]["action"] == draft["name"] and "replayed" not in done["result"]
+    assert a_claim(client, ws)["status"] == "closed"
+
+
+def test_two_callers_with_one_key_do_not_share_a_result(client, ws):
+    draft = authored(client, ws, requires_approval=False)
+    mo, di = join_as(client, ws, "mo", "member"), join_as(client, ws, "di", "member")
+    claim = a_claim(client, ws)
+    assert request(client, mo, draft["name"], claim, "closed", idempotency_key="k")["status"] == "applied"
+    other = request(client, di, draft["name"], claim, "open", idempotency_key="k")
+    assert other["status"] == "applied" and "replayed" not in other
+    assert a_claim(client, ws)["status"] == "open"
+
+
+def test_setting_a_value_back_again_is_not_a_replay(client, ws):
+    draft = authored(client, ws, requires_approval=False)
+    claim = a_claim(client, ws)
+    for status in ("closed", "open", "closed"):
+        got = request(client, ws, draft["name"], claim, status)
+        assert got["status"] == "applied" and "replayed" not in got
+        assert a_claim(client, ws)["status"] == status
+
+
+def test_a_refused_request_does_not_clear_someone_elses(client, ws):
+    draft = authored(client, ws, request_role="admin")
+    admin, member = join_as(client, ws, "al", "admin"), join_as(client, ws, "mo", "member")
+    claim = a_claim(client, ws)
+    assert request(client, admin, draft["name"], claim)["status"] == "needs_approval"
+    assert request(client, member, draft["name"], claim)["status"] == "denied"
+    [row] = pending(client, ws)
+    assert row["actor"] == f"user:{admin['user_id']}"
+    assert decide(client, ws, row["seq"], "deny").json()["status"] == "denied"
+    assert pending(client, ws) == []
+
+
+def test_an_applied_action_survives_the_next_run(client, ws):
+    draft = authored(client, ws)
+    member, claim = join_as(client, ws, "mo", "member"), a_claim(client, ws)
+    request(client, member, draft["name"], claim)
+    [row] = pending(client, ws)
+    assert decide(client, ws, row["seq"]).json()["status"] == "applied"
+    for _ in range(2):
+        start(client, ws, "run")
+        assert a_claim(client, ws)["status"] == "closed"
+        assert [h["changed_by"] for h in history(client, ws, claim)].count(f"user:{member['user_id']}") == 1
+    others = client.get(f"/workspaces/{SLUG}/objects/Claim", headers=bearer(ws)).json()[1:]
+    assert all("note" not in o for o in others)
+
+
+@pytest.mark.parametrize("type_name", ["Return", "Class", "Role", "Params", "Principal"])
+def test_a_type_with_an_awkward_name_can_still_be_acted_on(client, ws, type_name):
+    """returns.csv is a fair file to bring. Python and the policy env use some of these words."""
+    d = tenant_dir(ws["org_id"]) / "workspaces" / SLUG
+    onto = yaml.safe_load((d / "ontology.yaml").read_text())
+    onto["object_types"][type_name] = onto["object_types"].pop("Claim")
+    for link in (onto.get("link_types") or {}).values():
+        link.update({k: type_name for k in ("from", "to") if link[k] == "Claim"})
+    (d / "ontology.yaml").write_text(yaml.safe_dump(onto, sort_keys=False))
+    start(client, ws, "run")
+    draft = authored(client, ws, object_type=type_name, requires_approval=False, request_role="owner",
+                     allowed_statuses=["open"])
+    def first():
+        return client.get(f"/workspaces/{SLUG}/objects/{type_name}", headers=bearer(ws)).json()[0]
+    def ask(status):
+        r = client.post(f"{ACTIONS}/{draft['name']}", headers=bearer(ws),
+                        json={"params": {next(iter(draft["params"])): first()["_id"], "status": status}})
+        assert r.status_code == 200, r.text
+        return r.json()
+    assert first()["status"] == "open"
+    got = ask("closed")
+    assert got["status"] == "applied", got
+    assert first()["status"] == "closed"
+    assert ask("open")["status"] == "rejected"
+
+
+def test_approving_an_action_that_is_gone_says_so_and_deny_clears_it(client, ws):
+    draft = authored(client, ws)
+    member = join_as(client, ws, "mo", "member")
+    request(client, member, draft["name"], a_claim(client, ws))
+    [row] = pending(client, ws)
+    (tenant_dir(ws["org_id"]) / "workspaces" / SLUG / "actions.yaml").write_text("actions: []\n")
+    got = decide(client, ws, row["seq"])
+    assert got.status_code == 409 and "no longer an action" in got.json()["detail"], got.text
+    assert decide(client, ws, row["seq"], "deny").status_code == 200
+    assert pending(client, ws) == []
+
+
+def test_accepts_at_the_same_time_all_land(client, ws):
+    bodies = [{**SET_STATUS, "template": t, "values": None} for t in ("flag_for_review", "assign_owner", "add_note")]
+    drafts = [client.post(f"{ACTIONS}/propose", headers=bearer(ws), json=b).json() for b in bodies]
+
+    def go(pair):
+        body, draft = pair
+        return actions_propose.accept(ws["org_id"], SLUG, body, draft["id"], f"user:{ws['user_id']}")["action"]
+    bodies = [{k: v for k, v in b.items() if v is not None} for b in bodies]
+    with ThreadPoolExecutor(3) as pool:
+        names = set(pool.map(go, zip(bodies, drafts, strict=True)))
+    got = client.get(ACTIONS, headers=bearer(ws)).json()["accepted"]
+    assert {a["name"] for a in got} == names and len(names) == 3
+    rules = client.get(f"/workspaces/{SLUG}/governance", headers=bearer(ws)).json()["rules"]
+    assert {f"tenant-action-{n}" for n in names} <= {r["id"] for r in rules}
+
+
+def test_two_decisions_at_once_settle_a_request_once(client, ws):
+    draft = authored(client, ws)
+    member, admin = join_as(client, ws, "mo", "member"), join_as(client, ws, "al", "admin")
+    request(client, member, draft["name"], a_claim(client, ws))
+    [row] = pending(client, ws)
+    with ThreadPoolExecutor(2) as pool:
+        got = list(pool.map(lambda a: decide(client, *a), [(ws, row["seq"], "approve"), (admin, row["seq"], "deny")]))
+    assert sorted(r.status_code for r in got) == [200, 404], [r.text for r in got]
+
+
+def test_a_param_the_action_does_not_declare_is_rejected(client, ws):
+    draft = authored(client, ws)
+    claim = a_claim(client, ws)
+    r = client.post(f"{ACTIONS}/{draft['name']}", headers=bearer(ws), json={
+        "params": {"claim_id": claim["_id"], "status": "closed", "approved_by_cfo": "yes"}})
+    assert r.json()["status"] == "rejected" and "approved_by_cfo" in r.json()["reason"], r.text
+    assert pending(client, ws) == []
+
+
+def test_a_member_cannot_say_they_ask_for_someone_else(client, ws):
+    draft = authored(client, ws)
+    member = join_as(client, ws, "mo", "member")
+    request(client, member, draft["name"], a_claim(client, ws), on_behalf_of=f"user:{ws['user_id']}")
+    rows = client.get(f"/workspaces/{SLUG}/audit", headers=bearer(ws)).json()
+    assert next(r for r in rows if r["action"] == draft["name"])["on_behalf_of"] is None
 
 
 # ---------------------------------------------------------------- another org

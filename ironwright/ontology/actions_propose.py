@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import keyword
 import re
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -49,6 +50,8 @@ RULE_PREFIX = "tenant-action-"
 ROLES_FROM = {"member": ["member", "admin", "owner"], "admin": ["admin", "owner"], "owner": ["owner"]}
 APPROVER_ROLES = ["owner", "admin"]
 RESERVED = frozenset({"propose", "accept"})
+# act() puts these in the env beside the object, so an object may not take one of the names.
+_ENV_NAMES = frozenset({"params", "principal", "role", "now", "approved_by"})
 MAX_VALUES = 20
 
 _NAME = re.compile(r"[a-z][a-z0-9_]{2,62}")
@@ -128,7 +131,10 @@ def draft(ontology: dict[str, Any], raw: Any) -> dict[str, Any]:
     if needs and needs not in props:
         raise DraftError(f"{tname}: {otype} has no {needs} property")
 
-    obj = f"{snake}_id"
+    # The object's name goes into expressions. A Return or a Class is a fair name for a type
+    # and no name at all to a parser, and a Role would hide the caller's role from the permit.
+    var = f"{snake}_object" if keyword.iskeyword(snake) or snake in _ENV_NAMES else snake
+    obj = f"{var}_id"
     params: dict[str, Any] = {obj: otype}
     picked = None
     for pname, spec in tpl["params"].items():
@@ -136,14 +142,14 @@ def draft(ontology: dict[str, Any], raw: Any) -> dict[str, Any]:
         if spec.get("values") == "picked":
             spec["values"] = picked = _values(c.get("values"), "values")
         params[pname] = spec
-    preconditions = [{"when": f"len({snake}) > 0", "message": f"the {otype} exists"}]
+    preconditions = [{"when": f"len({var}) > 0", "message": f"the {otype} exists"}]
     allowed = c.get("allowed_statuses")
     if allowed is not None:
         if "status" not in props:
             raise DraftError(f"allowed_statuses: {otype} has no status property")
         allowed = _values(allowed, "allowed_statuses")
         listed = ", ".join(repr(v) for v in allowed)  # each value passed _VALUE: no quote can reach the expression
-        preconditions.append({"when": f"{snake}.status in [{listed}]",
+        preconditions.append({"when": f"{var}.status in [{listed}]",
                               "message": f"the {otype} status is one of {', '.join(allowed)}"})
     roles = ROLES_FROM[role]
     rule = {"id": f"{RULE_PREFIX}{name}", "effect": "permit", "principal": "user:*", "action": f"action:{name}",
@@ -186,7 +192,7 @@ def action_def(d: dict[str, Any]) -> dict[str, Any]:
     """What act() runs. Built from the template every time, never read from disk."""
     return {"description": d["description"], "params": d["params"], "preconditions": d["preconditions"],
             "edits": d["edits"], "requires_approval": d["requires_approval"], "approver_roles": d["approver_roles"],
-            "template": d["template"], "object_type": d["object_type"]}
+            "template": d["template"], "object_type": d["object_type"], "declared_params_only": True}
 
 
 # ---------------------------------------------------------------- what a workspace holds
@@ -222,7 +228,13 @@ def servable(pack: Pack) -> Pack:
 
 
 def accept(org_id: str, slug: str, raw: Any, draft_id: str, accepted_by: str) -> dict[str, Any]:
-    """Check everything, take the store, then write. A refusal leaves the workspace as it was."""
+    """Check everything, take the store, then write. A refusal leaves the workspace as it was.
+    One accept at a time: both files are read, changed and replaced whole."""
+    with wt.governed_lock(wt.load_workspace(org_id, slug).dir):
+        return _accept(org_id, slug, raw, draft_id, accepted_by)
+
+
+def _accept(org_id: str, slug: str, raw: Any, draft_id: str, accepted_by: str) -> dict[str, Any]:
     pack = wt.load_workspace(org_id, slug)
     if not pack.ontology.get("object_types"):
         raise DraftError("accept an ontology first: an action acts on an accepted object type")
@@ -235,7 +247,7 @@ def accept(org_id: str, slug: str, raw: Any, draft_id: str, accepted_by: str) ->
     wt._policies(policies)
     try:
         store = OntologyStore(pack.paths.ensure().ontology_db)
-    except duckdb.IOException as e:
+    except (duckdb.IOException, duckdb.TransactionException) as e:
         raise StoreBusy() from e
     try:
         _replace_file(pack.dir / ACTIONS_FILE, yaml.safe_dump({"actions": [*kept, d["choices"]]}, sort_keys=False))

@@ -216,6 +216,8 @@ class Ontology:
                            if p not in params and not (isinstance(t, dict) and t.get("optional"))]
                 if missing:
                     raise ActionError(f"missing params {missing}")
+                if adef.get("declared_params_only") and (extra := sorted(set(params) - set(adef["params"]))):
+                    raise ActionError(f"unknown params {', '.join(extra)[:200]}")
             except (ActionError, ValueError) as e:
                 sp.event("invalid_params", error=str(e))
                 return finish("rejected", f"invalid parameters: {e}", policy=decision.to_dict())

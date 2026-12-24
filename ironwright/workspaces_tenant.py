@@ -624,7 +624,21 @@ def delete_workspace(org_id: str, slug: str) -> None:
 def _versions_lock(d: Path) -> Iterator[None]:
     """One writer at a time: a number and the yaml pointer change together. The exclusive
     create in _claim is the backstop if a shared volume does not honor flock."""
-    fd = os.open(d / ".source_versions.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with _flock(d / ".source_versions.lock"):
+        yield
+
+
+@contextlib.contextmanager
+def governed_lock(d: Path) -> Iterator[None]:
+    """One at a time for whatever changes a workspace's permits or settles an approval. Each
+    of those reads, checks and then writes, so two at once could both pass the check."""
+    with _flock(d / ".governed.lock"):
+        yield
+
+
+@contextlib.contextmanager
+def _flock(path: Path) -> Iterator[None]:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
