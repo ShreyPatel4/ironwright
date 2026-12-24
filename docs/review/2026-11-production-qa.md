@@ -38,7 +38,7 @@ Severity: P0 blocks launch, P1 must fix before launch, P2 polish, P3 nice. Each 
 | QA-01 #51 | P0 | Governed actions on a tenant workspace (integration) | Merge G2 and G6 onto main keep-both. Sign up, finish the wizard, then `GET /workspaces/<ws>/objects/<Type>` | 200 | 500 `internal error` with a request id. Server log: `NameError: wt` in `_serving_pack`. G2 moved `workspaces_tenant as wt` out of `platform_api.py`, and G6's new resolver still calls `wt.`. Objects, audit, approvals, decide, act and ontology all 500 on every tenant workspace. The journey's `govern_action` step goes red. `ruff --select F821` catches it | API (repro in steps) | api |
 | QA-02 #52 | P1 | Approvals on a tenant workspace (integration) | Same merge. A member asks for an accepted action, then the owner opens the workspace | An Approvals view to decide it | The rail hides Approvals: G2 added `TENANT_HIDDEN = {agents, training, approvals}` and G6 needs the view. A member's request can never be approved in the UI. `tests/test_console_actions.py` fails on the integration and passes on G6 alone | `v-qa-desk-Pipeline.png` (rail note) | console |
 | QA-03 #53 | P1 | Reads under concurrency (**on main**) | Any workspace, 12 parallel `GET`s over `ontology`, `approvals`, `audit`, `training/labels` | 200 for all | Main: 2 of 24 answer 500. Integration: 13 of 24 on a demo pack, 10 of 24 on a tenant workspace. `TransactionException` in `OntologyStore.__init__`, which runs `create or replace macro` (a write) on every read. The walk hit it by just opening Approvals on Harborview Bank. Demo packs are shared by every org, so normal traffic will hit it | `v-banking_aml-desk-Approvals.png` | api |
-| QA-04 #54 | P1 | Sign-in rate limit behind a proxy | Read `api.py` `LoginLimit` and `hosted.serve`. Locally: 7 wrong logins for one account, then a correct login for any other account from the same address | One person's typos lock only that person, or that client | The bucket is `(path, socket address)`, and both servers run with `proxy_headers=False`. Behind Cloudflare, Railway or any load balancer, every customer has the proxy's address, so 10 attempts a minute is the budget for all customers together. One script locks everyone out of sign-in, sign-up and invites. Locally, 10 wrong logins for org B and then org C's correct password: 429 `too many sign-in attempts`, `retry-after: 60` | API | auth, deploy |
+| QA-04 #54 | P1 | Sign-in rate limit behind a proxy | Read `api.py` `LoginLimit` and `hosted.serve`. Locally: 10 wrong logins for one account, then a correct login for any other account from the same address | One person's typos lock only that person, or that client | The bucket is `(path, socket address)`, and both servers run with `proxy_headers=False`. Behind Cloudflare, Railway or any load balancer, every customer has the proxy's address, so 10 attempts a minute is the budget for all customers together. One script locks everyone out of sign-in, sign-up and invites. Locally, 10 wrong logins for org B and then org C's correct password: 429 `too many sign-in attempts`, `retry-after: 60` | API | auth, deploy |
 | QA-05 #55 | P1 | Password rules | Sign up with a password of 8 spaces, or `password` | Refused, with a rule the field states | Both create an org and a session. The only rule is `len >= 8`. The field has no `minlength` and states no rule | `s-spaces-password.png` | auth |
 | QA-06 #56 | P1 | Back, forward, deep links | Open a workspace, click Ask, then Audit, then press Back | Back goes to Ask. A link can open a view | The URL stays `/console/` on every view. Back leaves the app to the previous site (`about:blank` in the walk). `/console/#ask` in a new tab opens Workspaces. Reload does keep the view, through `iw.last` | `n-back-from-audit.png`, `n-deep-link.png` | console |
 | QA-07 | P2 | Two devices | Sign in on a laptop, then sign in as the same person on a phone, then use the laptop | Both sessions live, or the first one is told why it ended | `_open_session` deletes every other session of that user. The laptop's next call is 401 and it drops to the door with no word why. Two tabs share one session, so they are fine | API (`/auth/me` 401 for the first token) | auth |
@@ -84,6 +84,25 @@ Every view on the tenant workspace and on all five demo packs opened without an 
 ## Launch verdict
 
 Not ready. One P0 blocks it: G2 and G6 cannot ship together as they stand, because a clean-looking merge 500s every governed route on a customer workspace (QA-01). Five P1s must also be fixed first. The same merge hides the Approvals view that G6 depends on (QA-02). Main itself fails about one read in twelve with 12 requests in flight on a shared demo pack (QA-03), and one attacker behind the production proxy can lock every customer out of sign-in (QA-04). Passwords need a real rule (QA-05), and views need real URLs (QA-06). Fix those six and I would launch. The rest is polish. The parts that matter most for trust held under everything I threw at them: isolation, roles, approvals, and the journey from a messy file to a cited answer.
+
+## Re-run, 23 December 2026
+
+I ran the walk again on main plus #58, #46 and #45, with QA-01 and QA-02 fixed. Same setup as before: SQLite, local disk, headless Chromium, both widths, axe-core 4.10.2. The build was `0f46452`.
+
+| What | Result |
+|---|---|
+| The walk | 10 passed. Every view on the tenant workspace and the five demo packs opened with no error and no refused call. No server error in the log |
+| QA-01 #51 | Fixed. Every governed route answers on a customer workspace. The proof is `tests/e2e/test_journey.py`, which ends on an approved action, and `test_tenant_reads.py` |
+| QA-02 #52 | Fixed. The walk shows Approvals in the rail on a customer workspace. It never presses Approve, so the proof that an owner can is `tests/test_console_actions.py`, in a browser |
+| QA-03 #53 | **Still open.** 24 reads of a demo pack, 12 at a time: 2 answered 500 on this build, and 4 on an earlier one (`6177694`) |
+| QA-04 #54 | **Still open.** Not touched, not re-tested |
+| QA-05 #55 | **Still open.** Eight spaces still make an account |
+| QA-16 | **Still open.** The same critical axe findings, `select-name` on every view first |
+| QA-06 #56 | **Still open.** Back still leaves the console, and `#ask` still opens Workspaces |
+
+A review of the merge found defects this walk does not look for: an approval that said applied and changed nothing, a refused request that cleared someone else's, and approved changes lost at the next run. They are fixed here with tests, and the build log has the story.
+
+**Verdict: still not ready.** The P0 is closed. Four P1s are left: QA-03 to QA-06.
 
 ## Cross-ticket asks
 
