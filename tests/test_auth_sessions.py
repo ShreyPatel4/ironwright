@@ -77,12 +77,19 @@ def test_the_cookie_alone_opens_the_door_for_reads(client):
     assert client.get("/workspaces").status_code == 200
 
 
-def test_the_cookie_path_follows_the_base_path(meta_db, monkeypatch):
+@pytest.mark.parametrize("prefix", ["/projects/ironwright/app", ""])
+def test_the_cookie_works_where_the_sign_in_came_through(meta_db, monkeypatch, prefix):
+    """The app answers under the base path and at the root of its own host. A cookie scoped
+    to the prefix would never come back to the root, so sign in there would do nothing."""
     monkeypatch.setenv("IRONWRIGHT_BASE_PATH", "/projects/ironwright/app/")
+    from ironwright import basepath
     from ironwright.platform_api import create_platform_app
-    with fresh(create_platform_app()) as c:
-        r = c.post("/auth/signup", json={"email": "o@a.example", "password": PASSWORD, "org_name": "Acme"})
-    assert "path=/projects/ironwright/app;" in r.headers["set-cookie"].lower()
+    c = fresh(basepath.mount(create_platform_app()))
+    r = c.post(f"{prefix}/auth/signup", json={"email": "o@a.example", "password": PASSWORD, "org_name": "Acme"})
+    assert f"path={prefix or '/'};" in r.headers["set-cookie"].lower()
+    assert c.get(f"{prefix}/auth/me").status_code == 200
+    out = c.post(f"{prefix}/auth/logout", headers=csrf(c, r.json()))
+    assert out.status_code == 200 and not c.cookies.get(auth.SESSION_COOKIE)
 
 
 def test_a_cookie_session_cannot_write_without_the_csrf_token(client):

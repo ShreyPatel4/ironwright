@@ -7,13 +7,18 @@ let principal = "user:console";
 export const setPrincipal = (p) => { principal = p || "user:console"; };
 export const getPrincipal = () => principal;
 
+// Where the API lives: the folder above the console, from the <base href> the server set.
+// "" at the root of a host, "/projects/ironwright/app" behind coconutlabs.org's rewrite.
+export const API_BASE = new URL(".", document.baseURI).pathname.replace(/\/console\/$/, "").replace(/\/$/, "");
+const at = (path) => API_BASE + path;
+
 let csrf = null;
 export const setCsrf = (t) => { csrf = t || null; };
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"]);
 
 async function req(path, opts = {}) {
   const unsafe = !SAFE.has((opts.method || "GET").toUpperCase());
-  const r = await fetch(path, {
+  const r = await fetch(at(path), {
     credentials: "same-origin",
     ...opts,
     headers: { "x-principal": principal,
@@ -49,7 +54,7 @@ const AUTH_EVENTS = "auth.,mfa.,token.,member.,org.require_mfa";
 // The cookie rides a fetch, so the file comes through fetch and then a click on a
 // throwaway link to the bytes.
 async function saveFile(path, name) {
-  const r = await fetch(path, { credentials: "same-origin" });
+  const r = await fetch(at(path), { credentials: "same-origin" });
   if (!r.ok) {
     let detail = r.statusText;
     try { detail = (await r.json()).detail ?? detail; } catch { /* keep statusText */ }
@@ -102,6 +107,7 @@ export const api = {
   discovery: (ws) => req(`/workspaces/${ws}/discovery`),
   authStatus: () => req("/auth/status"),
   login: (email, password) => post("/auth/login", { email, password }),
+  demo: () => post("/auth/demo", {}),
   signup: (email, password, org_name) => post("/auth/signup", { email, password, org_name }),
   // The CSRF token is passed in because Login calls this before it is stored.
   switchOrg: (slug, token) => req(`/orgs/${encodeURIComponent(slug)}/switch`, {
@@ -169,6 +175,10 @@ export const api = {
   rewriteSilver: (ws, declined, renames) => post(`/workspaces/${ws}/silver/draft`, { declined, renames }),
   ontologyProposal: (ws) => req(`/workspaces/${ws}/ontology/proposal`),
   ontologyAccept: (ws, proposal_id, edits) => post(`/workspaces/${ws}/ontology/accept`, { proposal_id, edits }),
+  actions: (ws) => req(`/workspaces/${ws}/actions`),
+  actionPropose: (ws, choices) => post(`/workspaces/${ws}/actions/propose`, choices),
+  actionAccept: (ws, choices, draft_id) => post(`/workspaces/${ws}/actions/accept`, { ...choices, draft_id }),
+  act: (ws, action, params) => post(`/workspaces/${ws}/actions/${action}`, { params }),
   members: (slug) => req(`${org(slug)}/members`),
   invite: (slug, email, role) => post(`${org(slug)}/invites`, { email, role }),
   setMemberRole: (slug, userId, role) => put(`${org(slug)}/members/${userId}`, { role }),

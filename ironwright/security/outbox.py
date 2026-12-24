@@ -22,8 +22,8 @@ from pathlib import Path
 
 import httpx
 
+from .. import basepath
 from ..config import bind_host, bind_port, private_dir, secure_data_root, setting
-from . import cookies
 
 log = logging.getLogger("ironwright.mail")
 RESEND_URL = "https://api.resend.com/emails"
@@ -41,8 +41,7 @@ def file_path() -> Path:
 def link(fragment: str) -> str:
     """A console link. The token rides in the fragment, which no server or log sees."""
     origin = (setting("PUBLIC_URL") or f"http://{bind_host()}:{bind_port()}").rstrip("/")
-    base = cookies.base_path().rstrip("/")
-    return f"{origin}{base}/console/#{fragment}"
+    return f"{origin}{basepath.prefix()}/console/#{fragment}"
 
 
 def _to_file(to: str, subject: str, text: str) -> None:
@@ -101,7 +100,9 @@ def deliver(messages: list[tuple[str, str, str]]) -> None:
     """After commit. A provider failure is logged and never answered: a reset request for
     an email must look the same whether or not a mail went out. So must its timing, so a
     provider is called off the request thread, and the answer never waits on it. The
-    local file is written at once, which keeps the local inbox in order."""
+    local file is written at once, which keeps the local inbox in order. A demo visitor's
+    address cannot receive mail, so nothing is sent to one."""
+    messages = [m for m in messages if not m[0].endswith(".invalid")]
     if (setting("MAIL") or "file").strip().lower() == "file":
         _send_all(messages)
     elif messages:

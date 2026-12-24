@@ -632,7 +632,13 @@ def _claim_version(d: Path, record: dict[str, Any]) -> int:
 
 def accept(org_id: str, slug: str, proposal_id: str, edits: list[Any], accepted_by: str) -> dict[str, int]:
     """Validate everything, then take the store, then write. A refusal at any of
-    those steps leaves the workspace as it was."""
+    those steps leaves the workspace as it was. It rewrites policies.yaml, which an action
+    accept rewrites too, so the two take turns."""
+    with wt.governed_lock(wt.load_workspace(org_id, slug).dir):
+        return _accept(org_id, slug, proposal_id, edits, accepted_by)
+
+
+def _accept(org_id: str, slug: str, proposal_id: str, edits: list[Any], accepted_by: str) -> dict[str, int]:
     pack = wt.load_workspace(org_id, slug)
     proposal = read_proposal(org_id, slug)
     if proposal is None or proposal["id"] != proposal_id:

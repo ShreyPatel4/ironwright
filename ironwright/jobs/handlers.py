@@ -116,6 +116,11 @@ def _run_tenant(ctx: JobCtx, pack: Any, params: dict[str, Any], log: Callable[[s
         log(f"[{pack.name}] stopped by drift")
         raise JobError(str(e)) from e
     log(f"[{pack.name}] done in {round(time.perf_counter() - t0, 2)}s, evals passed: {report['passed']}")
+    built = pack.paths.reports / "ontology.json"
+    lost = json.loads(built.read_text()).get("edits_with_no_place", 0) if built.exists() else 0
+    if lost:
+        log(f"[{pack.name}] {lost} applied actions were not put back: the key or the property they were "
+            "made under has changed. They stay in the audit log.")
     return {"workspace": pack.name, "stages": [], "mode": mode, "evals": {"passed": report["passed"]},
             "layers": report["layers"], "verification": derive_verification(pack)}
 

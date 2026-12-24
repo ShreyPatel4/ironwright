@@ -23,17 +23,20 @@ from fastapi import HTTPException, Request
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from . import durable
+from .config import setting
 from .security import cookies, tokens
 from .tenancy import service
 from .tenancy.models import DEV_ORG_ID, DEV_ORG_SLUG, DEV_USER_ID, Ctx
 
 CONSOLE_PRINCIPAL = "user:console"
 IDLE_SECONDS = service.IDLE_SECONDS
-# "/" only redirects to the console. The console itself is a mount, which
-# route dependencies never reach.
+# "/" only redirects to the console, and "/console" is the console page without its
+# slash. The console itself is a mount, which route dependencies never reach.
 PUBLIC_ROUTES = frozenset({"/auth/status", "/auth/login", "/auth/signup",
-                           "/auth/accept-invite", "/auth/verify", "/auth/reset-request",
-                           "/auth/reset", "/auth/mfa", "/auth/logout", "/"})
+                           "/auth/accept-invite", "/auth/demo", "/auth/verify", "/auth/reset-request",
+                           "/auth/reset", "/auth/mfa", "/auth/logout", "/", "/console"})
+SIGNUP_MODES = ("open", "invite", "closed")
 SESSION_COOKIE = cookies.SESSION_COOKIE
 # All a member can reach while their org requires MFA and they have not set it up.
 MFA_SETUP_ROUTES = frozenset({"/auth/me", "/auth/logout", "/auth/mfa/status", "/auth/mfa/enrol",
@@ -46,6 +49,17 @@ _now = time.time
 
 def dev_open() -> bool:
     return os.environ.get("IRONWRIGHT_DEV_OPEN") == "1"
+
+
+def signup_mode() -> str:
+    """IRONWRIGHT_SIGNUP: open makes orgs, invite lets only the invited in, closed lets
+    nobody new in. Signing in always works. Prod defaults to invite, everything else to open."""
+    raw = (setting("SIGNUP") or "").strip().lower()
+    if not raw:
+        return "invite" if setting("ENV", "local") == "prod" else "open"
+    if raw not in SIGNUP_MODES:
+        raise ValueError(f"IRONWRIGHT_SIGNUP must be one of {', '.join(SIGNUP_MODES)}, not {raw!r}")
+    return raw
 
 
 def is_agent(principal: str) -> bool:
@@ -89,7 +103,9 @@ def _dev_ctx(request: Request) -> Ctx:
 def ctx(request: Request) -> Ctx:
     """Who is calling, and for which org. The one dependency; see contract 1."""
     if dev_open():
-        return _dev_ctx(request)
+        found = _dev_ctx(request)
+        durable.hydrate_for(request, found.org_id)
+        return found
     token, via = cookies.credential(request.headers)
     template = getattr(request.scope.get("route"), "path", None)
     if via == "bearer" and tokens.is_token(token):
@@ -100,6 +116,7 @@ def ctx(request: Request) -> Ctx:
         if not tokens.allows(scopes, request.method, template):
             raise HTTPException(403, tokens.REFUSAL)
         request.state.ctx = found
+        durable.hydrate_for(request, found.org_id)
         return found
     found = getattr(request.state, "ctx", None) if via else None
     found = found if found and not is_service(found.principal) else session_ctx(token)
@@ -111,6 +128,7 @@ def ctx(request: Request) -> Ctx:
     if template not in MFA_SETUP_ROUTES and service.mfa_setup_required(found):
         raise HTTPException(403, "your org requires two-step sign in. Set it up in Settings, Security")
     request.state.ctx = found
+    durable.hydrate_for(request, found.org_id)  # a fresh disk gets this org back first
     return found
 
 

@@ -51,6 +51,14 @@ jobs:
         run: |
           pytest -q -rs tests/e2e/test_refresh_console.py | tee refresh.txt
           ! grep -q SKIPPED refresh.txt
+      - name: Every console view on a wizard-made workspace, against the real backend
+        run: |
+          pytest -q -rs tests/e2e/test_tenant_views.py | tee views.txt
+          ! grep -q SKIPPED views.txt
+      - name: The wizard under coconutlabs.org's path, behind a rewrite like Vercel's
+        run: |
+          pytest -q -rs tests/e2e/test_wizard_under_prefix.py | tee prefix.txt
+          ! grep -q SKIPPED prefix.txt
 
   # The hosted stack from the outside: build the image, boot api + postgres +
   # object store, walk it, then prove where the data landed. The same store also
@@ -74,7 +82,7 @@ jobs:
         run: |
           timeout 180 bash -c 'until curl -sf http://127.0.0.1:8000/readyz; do sleep 2; done'
           docker compose exec -T api ironwright run --pack all
-      - run: python deploy/hosted_smoke.py --base http://127.0.0.1:8000 --wait 30 | tee smoke.txt
+      - run: python deploy/hosted_smoke.py --base http://127.0.0.1:8000 --wait 30 --state smoke-state.json | tee smoke.txt
       - name: The catalog is in postgres, for the demo pack and the tenant
         run: |
           read -r _ org ws < <(grep '^tenant ' smoke.txt)
@@ -99,6 +107,24 @@ jobs:
         run: |
           test "$(docker compose exec -T api id -u)" = "10001"
           test "$(docker compose exec -T worker id -u)" = "10001"
+      # Cloudflare Containers lose their disk on every sleep. Do that here: remove api and
+      # worker and their volume, bring them back on an empty disk, and read org a's
+      # workspace, Ask answer, job log and audit chain again. Any difference fails.
+      - name: Wipe the disk, restart api and worker, and org a's state comes back
+        run: |
+          docker compose rm -sf api worker
+          docker volume rm ironwright_app-data
+          docker compose up -d api worker
+          test -z "$(docker compose exec -T api ls -A /data/tenants 2>/dev/null)"
+          python deploy/hosted_smoke.py --base http://127.0.0.1:8000 --wait 120 --verify smoke-state.json
+          read -r _ org ws < <(grep '^tenant ' smoke.txt)
+          docker compose exec -T api test -f "/data/tenants/$org/workspaces/$ws/workspace.yaml"
+      # The demo packs are not snapshotted. They come back from code, on a catalog that
+      # still holds their tables, and a tenant reads their evals again.
+      - name: The demo packs rebuild from code on the empty disk
+        run: |
+          docker compose exec -T api ironwright run --pack all
+          python deploy/hosted_smoke.py --base http://127.0.0.1:8000 --wait 30 --verify smoke-state.json --packs retail insurance_claims
       - if: failure()
         run: docker compose logs --no-color --tail 200
       - if: always()
@@ -119,7 +145,7 @@ jobs:
           done
           sleep 3
           pip install -e ".[dev]"
-          pytest -q -rs tests/test_hosted.py | tee out.txt
+          pytest -q -rs tests/test_hosted.py tests/test_durable.py | tee out.txt
           ! grep -q SKIPPED out.txt
 
   # The customer's whole journey on the compose stack, then a second org trying to reach all
@@ -178,6 +204,24 @@ jobs:
       - if: always()
         run: docker compose down -v
 
+  # The Cloudflare container's shape on compose: the image started the way the Worker starts
+  # it (worker and API in one), under coconutlabs.org's prefix, then smoked. Deploying is
+  # deploy-cloudflare.yml's job, by hand. Nothing here talks to Cloudflare.
+  cf-check:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: make cf-check
+
   site:
     needs: test
     runs-on: ubuntu-latest
@@ -204,20 +248,3 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy site --project-name ironwright --branch ${{ github.head_ref || github.ref_name }}
-
-  route-worker:
-    needs: site
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Deploy the coconutlabs.org/ironwright route
-        if: ${{ env.CF_TOKEN != '' }}
-        env:
-          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: deploy/route-worker
-          command: deploy

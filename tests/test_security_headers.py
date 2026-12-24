@@ -21,7 +21,8 @@ def csp_of(headers) -> dict[str, str]:
 @pytest.mark.parametrize("path", ["/auth/status", "/no/such/route"])
 def test_hsts_is_on_every_answer(app, path):
     h = TestClient(app).get(path).headers
-    assert h["strict-transport-security"] == "max-age=63072000; includeSubDomains"
+    assert h["strict-transport-security"] == "max-age=63072000"
+    assert "includesubdomains" not in h["strict-transport-security"].lower(), "coconutlabs.org is not ours to set"
 
 
 def test_nobody_may_frame_us(app):

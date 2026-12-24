@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .. import auth
-from ..tenancy import ROLES, Ctx, quotas
+from ..tenancy import ROLES, Ctx, quotas, visitor
 from ..tenancy import service as tenancy
 from ..tenancy.models import at_least
 from . import cookies, mfa, ratelimit, tokens
@@ -52,11 +52,11 @@ def seen(request: Request) -> dict[str, str]:
             "replacing": cookies.credential(request.headers)[0]}
 
 
-def opened(answer: dict[str, Any], status: int = 200) -> JSONResponse:
+def opened(request: Request, answer: dict[str, Any], status: int = 200) -> JSONResponse:
     """An MFA ticket is not a session, so it gets no cookie."""
     response = JSONResponse(answer, status_code=status)
     if "token" in answer:
-        cookies.issue(response, answer["token"], tenancy.ABSOLUTE_SECONDS)
+        cookies.issue(request, response, answer["token"], tenancy.ABSOLUTE_SECONDS)
     return response
 
 
@@ -71,14 +71,29 @@ def auth_status(request: Request) -> dict[str, Any]:
         session = {**auth.describe(found), "csrf": cookies.csrf_of(token),
                    "mfa_setup_required": tenancy.mfa_setup_required(found)}
     return {"seeded": auth.seeded(), "dev_open": auth.dev_open(), "session": session,
+            "signup": auth.signup_mode(), "demo": visitor.demo_org() is not None,
             "note": "Every API route needs a session. Sign up to make an org, "
                     "or accept an invite to join one."}
 
 
+@router.post("/auth/demo")
+def auth_demo(request: Request) -> JSONResponse:
+    slug = visitor.demo_org()
+    if slug is None:
+        raise HTTPException(404, "this server has no demo org")
+    return opened(request, visitor.visit(slug, auth._now(), seen(request)))
+
+
 @router.post("/auth/signup", status_code=201)
 def auth_signup(body: SignupBody, request: Request) -> JSONResponse:
+    mode = auth.signup_mode()
+    if mode == "invite":
+        raise HTTPException(403, "new orgs are by invite here. Ask an org owner for an invite, "
+                                 "or try the demo.")
+    if mode == "closed":
+        raise HTTPException(403, "signups are closed here")
     try:
-        return opened(tenancy.signup(body.email, body.password, body.org_name, auth._now(), seen(request)), 201)
+        return opened(request, tenancy.signup(body.email, body.password, body.org_name, auth._now(), seen(request)), 201)
     except tenancy.Invalid as e:
         raise HTTPException(422, str(e)) from e
     except tenancy.EmailTaken as e:
@@ -88,7 +103,7 @@ def auth_signup(body: SignupBody, request: Request) -> JSONResponse:
 @router.post("/auth/login")
 def auth_login(body: LoginBody, request: Request) -> JSONResponse:
     try:
-        return opened(tenancy.login(body.email, body.password, auth._now(), seen(request)))
+        return opened(request, tenancy.login(body.email, body.password, auth._now(), seen(request)))
     except ratelimit.Locked as e:
         raise HTTPException(429, ratelimit.LOCKED_DETAIL) from e
     except tenancy.BadCredentials as e:
@@ -97,8 +112,10 @@ def auth_login(body: LoginBody, request: Request) -> JSONResponse:
 
 @router.post("/auth/accept-invite")
 def auth_accept_invite(body: AcceptInviteBody, request: Request) -> JSONResponse:
+    if auth.signup_mode() == "closed":
+        raise HTTPException(403, "signups are closed here, invites included")
     try:
-        return opened(tenancy.accept_invite(body.token, body.password, auth._now(), seen(request)))
+        return opened(request, tenancy.accept_invite(body.token, body.password, auth._now(), seen(request)))
     except tenancy.NoSuchInvite as e:
         raise HTTPException(404, "that invite is not valid") from e
     except ratelimit.Locked as e:
@@ -180,7 +197,7 @@ def auth_logout(request: Request) -> JSONResponse:
         raise HTTPException(403, "this request needs the X-CSRF-Token header; reload the page and try again")
     tenancy.revoke(token)
     response = JSONResponse({"ok": True})
-    cookies.clear(response)
+    cookies.clear(request, response)
     return response
 
 
@@ -197,10 +214,10 @@ def auth_end_session(session_id: str, c: CtxDep) -> dict[str, bool]:
 
 
 @router.post("/auth/sessions/revoke-all")
-def auth_sign_out_everywhere(c: CtxDep) -> JSONResponse:
+def auth_sign_out_everywhere(request: Request, c: CtxDep) -> JSONResponse:
     tenancy.revoke_all(c.user_id, c.principal, auth._now())
     response = JSONResponse({"ok": True})
-    cookies.clear(response)
+    cookies.clear(request, response)
     return response
 
 
@@ -209,7 +226,7 @@ def org_switch(slug: str, request: Request, c: CtxDep) -> JSONResponse:
     answer = tenancy.switch(c, slug, auth._now(), seen(request))
     if answer is None:
         raise HTTPException(404, NOT_FOUND)
-    return opened(answer)
+    return opened(request, answer)
 
 
 @router.post("/orgs/{slug}/invites", status_code=201)
@@ -258,7 +275,7 @@ def _conflicts(change: Any) -> Any:
 def auth_mfa(body: MfaBody, request: Request) -> JSONResponse:
     """The second step of a sign in. Wrong codes count toward the email's lock."""
     try:
-        return opened(tenancy.complete_mfa(body.ticket, body.code, body.recovery_code, auth._now(), seen(request)))
+        return opened(request, tenancy.complete_mfa(body.ticket, body.code, body.recovery_code, auth._now(), seen(request)))
     except ratelimit.Locked as e:
         raise HTTPException(429, ratelimit.LOCKED_DETAIL) from e
     except tenancy.BadCredentials as e:
@@ -280,7 +297,7 @@ def auth_mfa_enrol(c: CtxDep, body: CodeBody | None = None) -> dict[str, str]:
 def auth_mfa_confirm(body: CodeBody, request: Request, c: CtxDep) -> JSONResponse:
     done = _conflicts(lambda: tenancy.mfa_confirm(c, body.code or "", auth._now(), seen(request)))
     response = JSONResponse(done)
-    cookies.issue(response, done["session"]["token"], tenancy.ABSOLUTE_SECONDS)
+    cookies.issue(request, response, done["session"]["token"], tenancy.ABSOLUTE_SECONDS)
     return response
 
 

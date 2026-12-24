@@ -72,6 +72,35 @@ def _sim(a: str, b: str) -> float:
     return max(s1, s2)
 
 
+def _reapply(store: OntologyStore, types: dict[str, Any]) -> dict[str, int]:
+    """A person approved these, so a load from the source files does not undo them. Each one is
+    a version again, under who asked for it. An object is found by source, key column and key,
+    all three, because its id moves with its type's name and one value can be another row's key
+    in another column. A property the files own and someone dropped from the ontology stays
+    dropped. What finds no single place is counted, never guessed, and stays on record."""
+    owners: dict[tuple[str, str, str], set[tuple[str, str]]] = {}
+    for obj_at, keys in store.source_keys().items():
+        for k in keys:
+            owners.setdefault(k, set()).add(obj_at)
+    done = lost = 0
+    for e in store.edits():
+        found = set().union(*(owners.get(k, set()) for k in e["keys"]))
+        found = {f for f in found if f[0] == e["type"]} or found
+        if len(found) != 1:
+            lost += 1
+            continue
+        [(type_, id_)] = found
+        declared = {f for s in types[type_]["sources"] for f in s["fields"]}
+        kept = {k: v for k, v in e["props"].items() if k not in e["file_props"] or k in declared}
+        if not kept:
+            lost += 1
+            continue
+        obj = store.get(type_, id_)
+        store.upsert(type_, id_, {**obj, **kept}, obj["_title"], changed_by=e["actor"], action_run=e["action_run"])
+        done += 1
+    return {"reapplied_edits": done, "edits_with_no_place": lost}
+
+
 def build_ontology(pack: Pack, tracer: Tracer) -> dict[str, Any]:
     ont = pack.ontology
     lake = Lakehouse(pack)
@@ -88,6 +117,7 @@ def build_ontology(pack: Pack, tracer: Tracer) -> dict[str, Any]:
                 norm = res.get("normalize", {})
                 cands: dict[str, dict[str, Any]] = {}
                 for src in tdef["sources"]:
+                    store.built_from(tname, src["system"], str(src["key"]), sorted(src["fields"]))
                     view = src["table"].replace(".", "_")
                     cols = {f: c for f, c in src["fields"].items()}
                     sel = ", ".join([f"{src['key']} as __key"] + [f"{c} as \"{f}\"" for f, c in cols.items()])
@@ -215,6 +245,8 @@ def build_ontology(pack: Pack, tracer: Tracer) -> dict[str, Any]:
                     store.bulk("links", link_rows)
                 sp.set(links=made, orphans=orphans)
                 report["links"][lname] = {"links": made, "orphans": orphans}
+    if pack.is_tenant:
+        report.update(_reapply(store, ont["object_types"]))
     report["stats"] = store.stats()
     store.con.close()
     return report

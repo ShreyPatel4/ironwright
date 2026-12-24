@@ -50,7 +50,7 @@ BODY_CAP_EXEMPT = frozenset({("POST", "/uploads")})
 LOGIN_ATTEMPTS = 10           # per IP, per window
 LOGIN_WINDOW_S = 60.0
 # Every route that takes a password with no session behind it.
-DOORS = frozenset({"/auth/login", "/auth/signup", "/auth/accept-invite", "/auth/mfa",
+DOORS = frozenset({"/auth/login", "/auth/signup", "/auth/accept-invite", "/auth/demo", "/auth/mfa",
                    "/auth/reset", "/auth/reset-request", "/auth/verify"})
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}

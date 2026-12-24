@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { Err } from "../components.jsx";
+import ActionButton from "./ActionButton.jsx";
 
 export default function Ontology({ ws }) {
   const [desc, setDesc] = useState(null);
@@ -110,7 +111,7 @@ export default function Ontology({ ws }) {
                     <span className={`badge ${a.allowed ? "ok" : "bad"}`} title={a.reason}>
                       {a.action}{a.allowed ? (a.requires_approval ? " · needs approval" : "") : " · denied"}
                     </span>
-                    {!a.allowed && !ws.read_only && (
+                    {!a.allowed && !ws.read_only && ws.kind !== "workspace" && (
                       <button className="linklike" onClick={() => escalate(a)}
                               style={{ marginLeft: 4 }}
                               title="raise this exact denial to the owning role">escalate</button>
@@ -118,6 +119,15 @@ export default function Ontology({ ws }) {
                   </span>
                 ))}
               </div>
+              {ws.kind === "workspace" && (detail._allowed_actions ?? []).some((a) => a.allowed) && (
+                <div aria-label="actions on this object">
+                  {(detail._allowed_actions ?? []).filter((a) => a.allowed).map((a) => (
+                    <ActionButton action={a.action} fields={a.params} fixed={{ [a.param]: detail._id }}
+                                  key={a.action} label={a.description} requiresApproval={a.requires_approval}
+                                  ws={ws.name} />
+                  ))}
+                </div>
+              )}
               {escalated && (
                 <p aria-live="polite" className="note">
                   escalated as <span className="mono">{escalated.id}</span> to{" "}
@@ -126,8 +136,10 @@ export default function Ontology({ ws }) {
                 </p>
               )}
               <p className="note">Derived from live policy dry-runs for your identity against
-                this object, grants and generated policy included; a denied action shows its
-                rule on hover and can be escalated to the owning role from here.</p>
+                this object{ws.kind === "workspace"
+                  ? ". A denied action shows its rule on hover. An owner or admin decides who may ask."
+                  : ", grants and generated policy included; a denied action shows its rule on hover and can be "
+                    + "escalated to the owning role from here."}</p>
 
               <h3>Audit trail on this object</h3>
               {(detail._trail ?? []).length === 0

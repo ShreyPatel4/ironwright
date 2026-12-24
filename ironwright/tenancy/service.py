@@ -26,6 +26,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
+from .. import durable
 from ..config import (
     ORG_ID,
     UnsafePath,
@@ -123,6 +124,8 @@ def clean_email(email: str) -> str:
     local, at, domain = email.partition("@")
     if not (at and local and domain) or len(email) > 320:
         raise Invalid("that does not look like an email address")
+    if domain == "invalid" or domain.endswith(".invalid"):  # demo visitors live there, and they get swept
+        raise Invalid("that address cannot receive mail, so it cannot have an account")
     return email
 
 
@@ -780,9 +783,10 @@ def _add_file(z: zipfile.ZipFile, path: Path, name: str) -> None:
 def _add_workspace(z: zipfile.ZipFile, org_id: str, d: Path) -> dict[str, Any]:
     from .. import workspaces_tenant as wt
     from ..lake import Lakehouse
+    from ..ontology.actions_propose import ACTIONS_FILE
 
     base = f"workspaces/{d.name}"
-    for name in ("workspace.yaml", wt.RECORDS_FILE, "ontology.yaml", "policies.yaml"):
+    for name in ("workspace.yaml", wt.RECORDS_FILE, "ontology.yaml", ACTIONS_FILE, "policies.yaml"):
         _add_file(z, d / name, f"{base}/{name}")
     for sub in ("models/silver", "models/gold", "ontology_versions"):
         folder = d / sub
@@ -987,6 +991,7 @@ def delete_org_data(org_id: str, now: float) -> dict[str, str]:
             _remove_lake_prefix(org_id)
             _remove_files(org_id)
             _forget_mail(org_id, request)
+            durable.forget(org_id)  # before the rows: they are what lets a failed run come back
             break
         except OSError:
             if wait is None:
