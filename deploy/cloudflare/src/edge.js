@@ -97,8 +97,34 @@ async function isRuntimeError(answer) {
   return (await answer.clone().text()).startsWith("Error proxying request to container");
 }
 
+// The app limits sign-in tries per client address, and it only ever sees this Worker. So the
+// Worker writes the address into a header of its own, over anything the client sent there.
+//
+// On workers.dev the client is cf-connecting-ip, which Cloudflare sets. Through coconutlabs.org
+// that is Vercel, and the visitor's address is in a header anyone could send to workers.dev
+// directly. It counts only with the key the site and this Worker share.
+export const CLIENT_IP_HEADER = "x-ironwright-client-ip";
+export const SITE_KEY_HEADER = "x-ironwright-site-key";
+
+async function sameKey(sent, want) {
+  if (!sent || !want) return false;
+  const hash = async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+  const [a, b] = await Promise.all([hash(sent), hash(want)]);
+  return a.reduce((diff, byte, i) => diff | (byte ^ b[i]), 0) === 0;
+}
+
+async function withClient(request, siteKey) {
+  const headers = new Headers(request.headers);
+  const fromSite = await sameKey(headers.get(SITE_KEY_HEADER), siteKey);
+  const client = (fromSite && headers.get("x-vercel-forwarded-for")) || headers.get("cf-connecting-ip");
+  headers.delete(SITE_KEY_HEADER);
+  headers.delete(CLIENT_IP_HEADER);
+  if (client) headers.set(CLIENT_IP_HEADER, client);
+  return new Request(request, { headers });
+}
+
 // stub is the one container instance: getState(), wake(), fetch(request).
-export async function handle(request, stub, ctx) {
+export async function handle(request, stub, ctx, siteKey) {
   let state = "stopped";
   try { state = (await stub.getState()).status; } catch { /* treat as asleep */ }
   if (state !== "healthy") {
@@ -107,7 +133,7 @@ export async function handle(request, stub, ctx) {
     return secured(starting(request));
   }
   try {
-    const answer = await stub.fetch(request);
+    const answer = await stub.fetch(await withClient(request, siteKey));
     return secured((await isRuntimeError(answer)) ? starting(request) : answer);
   } catch {
     return secured(starting(request));

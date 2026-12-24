@@ -1,7 +1,7 @@
 // The Worker's edge logic with a fake container behind it. No network, no wrangler.
 //   node deploy/cloudflare/test.mjs
 import assert from "node:assert/strict";
-import { handle, STARTING_RETRY_SECONDS } from "./src/edge.js";
+import { handle, CLIENT_IP_HEADER, SITE_KEY_HEADER, STARTING_RETRY_SECONDS } from "./src/edge.js";
 
 function fakeStub(status, answer = () => new Response("from the app", { status: 200 })) {
   const seen = { started: 0, forwarded: [] };
@@ -41,6 +41,27 @@ test("a healthy container gets the request as it came, prefix and all", async ()
   assert.equal(r.status, 200);
   assert.equal(new URL(stub.seen.forwarded[0].url).pathname, "/projects/ironwright/app/console/assets/a.js");
   assert.equal(new URL(stub.seen.forwarded[0].url).search, "?v=1");
+});
+
+async function clientSeen(headers, siteKey) {
+  const stub = fakeStub("healthy");
+  await handle(new Request("https://x.example/auth/login", { method: "POST", body: "{}", headers }), stub, ctx(), siteKey);
+  const got = stub.seen.forwarded[0];
+  assert.equal(got.headers.get(SITE_KEY_HEADER), null, "the key stops at the Worker");
+  assert.equal(await got.text(), "{}", "the body still arrives");
+  return got.headers.get(CLIENT_IP_HEADER);
+}
+
+test("the app hears the client address from the Worker and never from the client", async () => {
+  const cf = { "cf-connecting-ip": "198.51.100.7" };
+  assert.equal(await clientSeen({ ...cf, [CLIENT_IP_HEADER]: "1.1.1.1" }), "198.51.100.7");
+  assert.equal(await clientSeen({ [CLIENT_IP_HEADER]: "1.1.1.1" }), null);
+  const site = { ...cf, "x-vercel-forwarded-for": "203.0.113.9" };
+  assert.equal(await clientSeen(site, "k"), "198.51.100.7", "no key");
+  assert.equal(await clientSeen({ ...site, [SITE_KEY_HEADER]: "wrong" }, "k"), "198.51.100.7", "wrong key");
+  assert.equal(await clientSeen({ ...site, [SITE_KEY_HEADER]: "undefined" }), "198.51.100.7", "no key is set here");
+  assert.equal(await clientSeen({ ...site, [SITE_KEY_HEADER]: "k" }, "k"), "203.0.113.9");
+  assert.equal(await clientSeen({ ...cf, [SITE_KEY_HEADER]: "k" }, "k"), "198.51.100.7", "the site sent no address");
 });
 
 test("the root of the workers.dev host is forwarded too", async () => {

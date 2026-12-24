@@ -99,6 +99,13 @@ def test_every_secret_the_runbook_names_is_passed_to_the_container():
         assert name in src, f"{name} is set on the Worker but never reaches the container"
 
 
+def test_the_app_trusts_the_header_the_worker_writes():
+    """Set in code beside the Worker that writes it, so no config can name another one."""
+    src = _index()
+    assert "IRONWRIGHT_CLIENT_IP_HEADER: CLIENT_IP_HEADER" in src
+    assert "headers.delete(CLIENT_IP_HEADER)" in src
+
+
 def test_every_mail_setting_reaches_the_container():
     """Links in mail carry a sign in. A setting the Worker drops sends them to the wrong
     place, or leaves them in a file on a disk that is gone after a sleep."""

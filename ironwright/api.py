@@ -34,7 +34,7 @@ from pydantic import BaseModel
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from . import auth, sqlguard
+from . import auth, clientip, sqlguard
 from .config import setting
 from .obs.middleware import RequestObs
 from .ontology.runtime import ActionError, Ontology
@@ -129,7 +129,7 @@ class KillSwitch:
 
 
 class LoginLimit:
-    """Attempts per door, per socket address. X-Forwarded-For is client text, so it never counts."""
+    """Attempts per door, per client address. clientip.py decides what that is behind a proxy."""
 
     def __init__(self, app, attempts: int = LOGIN_ATTEMPTS, window: float = LOGIN_WINDOW_S,
                  clock: Callable[[], float] = time.monotonic) -> None:
@@ -144,7 +144,7 @@ class LoginLimit:
             now = self.clock()
             for key in [k for k, hits in self.hits.items() if now - hits[-1] >= self.window]:
                 del self.hits[key]    # keeps the table as small as the live attackers
-            ip = scope["client"][0] if scope.get("client") else "unknown"
+            ip = clientip.bucket(scope)
             hits = self.hits.setdefault((scope["path"], ip), deque())
             while hits and now - hits[0] >= self.window:
                 hits.popleft()
@@ -228,6 +228,7 @@ def harden(app: FastAPI, clock: Callable[[], float] = time.monotonic) -> FastAPI
     if origin == "*":
         raise ValueError("IRONWRIGHT_CONSOLE_ORIGIN must name one origin, not a wildcard")
     allowed = [origin] if origin else []   # the console is same-origin unless told otherwise
+    clientip.header()   # a header we will not trust stops the start, not the first sign in
     app.add_middleware(BoardTileCap)
     app.add_middleware(SqlSlots)
     app.add_middleware(LoginLimit, clock=clock)

@@ -2,7 +2,7 @@
 // coconutlabs.org/projects/ironwright/app/* reaches it through a Vercel rewrite.
 // The runbook is deploy/cloudflare/README.md.
 import { Container } from "@cloudflare/containers";
-import { START, handle } from "./edge.js";
+import { START, CLIENT_IP_HEADER, handle } from "./edge.js";
 
 // Set with `wrangler secret put`, never in a file. Each one is handed to the container.
 const SECRETS = [
@@ -54,6 +54,7 @@ export class IronwrightPlatform extends Container {
       IRONWRIGHT_I_KNOW_THIS_IS_EXPOSED: "1",
       IRONWRIGHT_RUNS_WAIT: "0",
       IRONWRIGHT_DATA: "/data",
+      IRONWRIGHT_CLIENT_IP_HEADER: CLIENT_IP_HEADER,
     };
   }
 
@@ -66,6 +67,6 @@ export class IronwrightPlatform extends Container {
 
 export default {
   async fetch(request, env, ctx) {
-    return handle(request, env.IRONWRIGHT.getByName("main"), ctx);
+    return handle(request, env.IRONWRIGHT.getByName("main"), ctx, env.IRONWRIGHT_SITE_KEY);
   },
 };

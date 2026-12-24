@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import auth
+from .. import auth, clientip
 from ..tenancy import ROLES, Ctx, quotas, visitor
 from ..tenancy import service as tenancy
 from ..tenancy.models import at_least
@@ -47,7 +47,7 @@ class AcceptInviteBody(BaseModel):
 
 def seen(request: Request) -> dict[str, str]:
     """What the sessions list shows about a sign in, and the session it replaces."""
-    return {"ip": request.client.host if request.client else "",
+    return {"ip": clientip.of(request.scope),
             "user_agent": request.headers.get("user-agent", ""),
             "replacing": cookies.credential(request.headers)[0]}
 

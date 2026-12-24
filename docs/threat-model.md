@@ -171,7 +171,8 @@ These are real and I would rather say so.
   for this. I did not build them.
 - **The SQL slots and the door limit are per process and in memory.** Two API processes give an org
   twice the slots. A restart clears the door limit. Behind a reverse proxy every client shares one
-  door bucket, which fails closed and can lock people out for a minute.
+  door bucket, which can lock people out for a minute, unless `IRONWRIGHT_CLIENT_IP_HEADER` names the header
+  that proxy always sets. A wrong name there lets a client pick its own bucket. The lock per email still holds.
 - **`ironwright serve` still trusts `X-Principal`.** It has no session path, and that is why it binds
   loopback. Policy is a correctness control there, not a security control.
 - **DNS rebinding is not blocked.** There is no Host allowlist. The bearer token stops this on the
