@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import time
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from itertools import combinations
 from typing import Any
@@ -72,10 +73,32 @@ def _sim(a: str, b: str) -> float:
     return max(s1, s2)
 
 
-def _applied_edits(store: OntologyStore) -> list[tuple[str, str, str, str, dict[str, Any]]]:
+@dataclass
+class _Edit:
+    """What one governed action changed on one object, and where that object is now."""
+    type: str
+    id: str
+    actor: str
+    run: str
+    changed: dict[str, Any]
+    from_source: set[str]            # the properties here that the files own, not the action
+    keys: list[tuple[str, str]]      # the object's source keys, which outlive a renamed type
+
+
+def _applied_edits(store: OntologyStore) -> list[_Edit]:
     """What governed actions changed, oldest first, read off the audit log: the one record
     of them a rebuild does not clear. Only the properties an action changed, never the rest."""
-    out = []
+    from .actions_propose import templates
+
+    needed = {t["needs"] for t in templates().values() if t.get("needs")}
+    # The last build wrote each edit to the history of whatever the object was called then.
+    at = {run: (t, i) for run, t, i in store.con.execute(
+        "select action_run, type, id from object_history where action_run is not null").fetchall()}
+    keys: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for t, i, system, key in store.con.execute("select type, id, system, source_key from crosswalk").fetchall():
+        keys.setdefault((t, i), []).append((system, key))
+    out: list[_Edit] = []
+    added: set[tuple[str, str]] = set()
     for actor, run, objects, before, after in store.con.execute(
             "select actor, action_run, objects, before, after from audit_log "
             "where status = 'applied' and action_run is not null order by seq").fetchall():
@@ -83,22 +106,40 @@ def _applied_edits(store: OntologyStore) -> list[tuple[str, str, str, str, dict[
         for o in json.loads(objects or "null") or []:
             was, now = old.get(o["id"], {}), new.get(o["id"], {})
             changed = {k: v for k, v in now.items() if not k.startswith("_") and was.get(k) != v}
-            if changed:
-                out.append((o["type"], o["id"], actor, run, changed))
+            if not changed:
+                continue
+            added |= {(o["id"], k) for k in changed if k not in was and k not in needed}
+            type_, id_ = at.get(run, (o["type"], o["id"]))
+            out.append(_Edit(type_, id_, actor, run, changed,
+                             {k for k in changed if (o["id"], k) not in added}, keys.get((type_, id_), [])))
     return out
 
 
-def _reapply(store: OntologyStore, edits: list[tuple[str, str, str, str, dict[str, Any]]]) -> int:
-    """A person approved these, so a load from the source files does not undo them. An object
-    the files no longer hold is skipped. Each one is a version again, under who asked for it."""
-    done = 0
-    for type_, id_, actor, run, changed in edits:
+def _reapply(store: OntologyStore, edits: list[_Edit], types: dict[str, Any]) -> dict[str, int]:
+    """A person approved these, so a load from the source files does not undo them. Each one is
+    a version again, under who asked for it. A type can be renamed, which moves every id, so an
+    object is found by its source keys when its id is gone. A property someone dropped from the
+    ontology stays dropped. What finds no place is counted, never guessed."""
+    owners: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for t, i, system, key in store.con.execute("select type, id, system, source_key from crosswalk").fetchall():
+        owners.setdefault((system, key), set()).add((t, i))
+    done = lost = 0
+    for e in edits:
+        type_, id_ = e.type, e.id
         obj = store.get(type_, id_)
         if obj is None:
+            found = set().union(*(owners.get(k, set()) for k in e.keys))
+            if len(found) == 1:
+                [(type_, id_)] = found
+                obj = store.get(type_, id_)
+        declared = {f for s in (types.get(type_) or {}).get("sources", []) for f in s.get("fields", {})}
+        kept = {k: v for k, v in e.changed.items() if k not in e.from_source or k in declared}
+        if obj is None or not kept:
+            lost += 1
             continue
-        store.upsert(type_, id_, {**obj, **changed}, obj["_title"], changed_by=actor, action_run=run)
+        store.upsert(type_, id_, {**obj, **kept}, obj["_title"], changed_by=e.actor, action_run=e.run)
         done += 1
-    return done
+    return {"reapplied_edits": done, "edits_with_no_place": lost}
 
 
 def build_ontology(pack: Pack, tracer: Tracer) -> dict[str, Any]:
@@ -246,7 +287,7 @@ def build_ontology(pack: Pack, tracer: Tracer) -> dict[str, Any]:
                 sp.set(links=made, orphans=orphans)
                 report["links"][lname] = {"links": made, "orphans": orphans}
     if pack.is_tenant:
-        report["reapplied_edits"] = _reapply(store, edits)
+        report.update(_reapply(store, edits, ont["object_types"]))
     report["stats"] = store.stats()
     store.con.close()
     return report

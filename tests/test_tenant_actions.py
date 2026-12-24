@@ -440,6 +440,47 @@ def test_an_applied_action_survives_the_next_run(client, ws):
     assert all("note" not in o for o in others)
 
 
+def _reaccept(c: TestClient, who: dict, edits: list[dict]) -> None:
+    start(c, who, "ontology_propose")
+    onto = c.get(f"/workspaces/{SLUG}/ontology/proposal", headers=bearer(who)).json()
+    done = c.post(f"/workspaces/{SLUG}/ontology/accept", headers=bearer(who),
+                  json={"proposal_id": onto["id"], "edits": edits})
+    assert done.status_code == 200, done.text
+    work(who["org_id"], done.json()["job_id"])
+
+
+@pytest.mark.parametrize("new_name", ["Case", "Claimant"])
+def test_an_applied_action_follows_an_object_whose_type_was_renamed(client, ws, new_name):
+    """An id starts with three letters of the type, so one of these moves every id."""
+    draft = authored(client, ws, requires_approval=False)
+    note = authored(client, ws, template="add_note", values=None, requires_approval=False)
+    claim = a_claim(client, ws)
+    request(client, ws, draft["name"], claim)
+    r = client.post(f"{ACTIONS}/{note['name']}", headers=bearer(ws),
+                    json={"params": {"claim_id": claim["_id"], "note": "called them"}})
+    assert r.json()["status"] == "applied", r.text
+    _reaccept(client, ws, [{"op": "rename_object", "object": "Claim", "to": new_name}])
+    for _ in range(2):  # the second build starts from ids the audit log has never seen
+        rows = client.get(f"/workspaces/{SLUG}/objects/{new_name}", headers=bearer(ws)).json()
+        [mine] = [o for o in rows if o.get("note")]
+        assert (mine["status"], mine["note"], mine["_title"]) == ("closed", "called them", claim["_title"])
+        start(client, ws, "run")
+
+
+def test_a_property_someone_dropped_does_not_come_back_with_an_edit(client, ws):
+    draft = authored(client, ws, requires_approval=False)
+    note = authored(client, ws, template="add_note", values=None, requires_approval=False)
+    claim = a_claim(client, ws)
+    request(client, ws, draft["name"], claim)
+    for text in ("one", "two"):
+        client.post(f"{ACTIONS}/{note['name']}", headers=bearer(ws),
+                    json={"params": {"claim_id": claim["_id"], "note": text}})
+    _reaccept(client, ws, [{"op": "drop_property", "object": "Claim", "property": "status"}])
+    rows = client.get(f"/workspaces/{SLUG}/objects/Claim", headers=bearer(ws)).json()
+    assert all("status" not in o for o in rows)
+    assert [o["note"] for o in rows if o.get("note")] == ["two"]
+
+
 @pytest.mark.parametrize("type_name", ["Return", "Class", "Role", "Params", "Principal"])
 def test_a_type_with_an_awkward_name_can_still_be_acted_on(client, ws, type_name):
     """returns.csv is a fair file to bring. Python and the policy env use some of these words."""
