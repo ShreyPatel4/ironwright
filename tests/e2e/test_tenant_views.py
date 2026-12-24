@@ -26,7 +26,7 @@ from test_wizard_real_backend import CLEAN_CSVS, PASSWORD, SLOW, Walk
 ROOT = Path(__file__).resolve().parents[2]
 # One real server and one browser for this file, the way the wizard's walk starts them.
 browser, console_dist, live = wizard.browser, wizard.console_dist, wizard.live
-HIDDEN = {"Agents", "Training", "Approvals"}
+HIDDEN = {"Agents", "Training"}
 
 expect = pytest.importorskip("playwright.sync_api").expect
 
@@ -187,6 +187,13 @@ def _bi(page, _state) -> None:
     expect(page.get_by_text("stays in your org's storage")).to_be_visible()
 
 
+def _approvals(page, _state) -> None:
+    """An action a human accepted waits here for a second human, so the view must be open."""
+    expect(page.get_by_text("Inbox empty.")).to_be_visible()
+    expect(page.get_by_text("You decide as yourself.")).to_be_visible()
+    expect(page.get_by_role("heading", name="Escalations")).to_have_count(0)
+
+
 def _audit(page, _state) -> None:
     page.get_by_role("button", name="Verify the chain").click()
     expect(page.get_by_text("intact")).to_be_visible()
@@ -209,7 +216,7 @@ def _platform(page, _state) -> None:
 CONTENT: dict[str, Callable] = {
     "Platform": _platform, "Sources": _sources, "Pipeline": _pipeline, "Loads": _loads,
     "Data explorer": _explorer, "Ontology": _ontology, "Discovery": _discovery, "Ask": _ask, "Boards": _boards,
-    "BI embed": _bi, "Audit": _audit, "Governance": _governance, "Principals": _principals,
+    "BI embed": _bi, "Approvals": _approvals, "Audit": _audit, "Governance": _governance, "Principals": _principals,
 }
 
 
@@ -247,6 +254,8 @@ def test_views_that_cannot_apply_are_hidden_with_a_reason(browser, live, built):
     reason = console.page.locator("nav.rail").get_by_label("views hidden here")
     for label in HIDDEN:
         expect(reason).to_contain_text(label)
+    expect(reason).not_to_contain_text("Approvals")
+    expect(reason).not_to_contain_text("actions")
     console.context.close()
 
 

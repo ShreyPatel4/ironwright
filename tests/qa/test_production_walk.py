@@ -49,6 +49,7 @@ FIXTURES = ROOT / "tests" / "fixtures"
 pytestmark = pytest.mark.skipif(not BASE, reason="IRONWRIGHT_QA_URL is not set: the QA walk needs a running stack")
 
 LOG: dict[str, Any] = {"base": BASE, "run": RUN, "steps": []}
+RAW_ON_SCREEN: list[str] = []
 
 
 def note(area: str, what: str, **data: Any) -> None:
@@ -67,6 +68,7 @@ def _write_log() -> Iterator[None]:
         except (OSError, ValueError, KeyError):
             runs = []
         out.write_text(json.dumps({"runs": [*runs, LOG]}, indent=1, default=str))
+    assert not RAW_ON_SCREEN, RAW_ON_SCREEN
 
 
 # HTTP, for setup the UI is not under test for.
@@ -152,6 +154,7 @@ class Tab:
         bad = [t.strip()[:200] for t in texts if t.strip()]
         if "Traceback" in body or re.search(r'\{"detail"|\[\{"type":', body):
             bad.append("raw JSON or traceback on screen")
+            RAW_ON_SCREEN.append(body[:300])  # the walk goes on, and fails at the end
         return bad
 
     def axe(self, label: str) -> list[dict[str, Any]]:

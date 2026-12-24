@@ -520,9 +520,10 @@ def _add_file(z: zipfile.ZipFile, path: Path, name: str) -> None:
 def _add_workspace(z: zipfile.ZipFile, org_id: str, d: Path) -> dict[str, Any]:
     from .. import workspaces_tenant as wt
     from ..lake import Lakehouse
+    from ..ontology.actions_propose import ACTIONS_FILE
 
     base = f"workspaces/{d.name}"
-    for name in ("workspace.yaml", wt.RECORDS_FILE, "ontology.yaml", "policies.yaml"):
+    for name in ("workspace.yaml", wt.RECORDS_FILE, "ontology.yaml", ACTIONS_FILE, "policies.yaml"):
         _add_file(z, d / name, f"{base}/{name}")
     for sub in ("models/silver", "models/gold", "ontology_versions"):
         folder = d / sub

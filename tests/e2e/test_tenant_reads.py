@@ -189,11 +189,23 @@ def test_agents_and_approvals_answer_empty_instead_of_refusing(stack, built):
     assert _as_read(stack, built, "escalations") == []
 
 
+def test_every_view_read_answers_once_a_governed_action_has_run(stack, built):
+    """Each branch passed alone: one gave every read a resolver, the other gave the governed
+    routes their own. This is the state only the two together reach (QA-01)."""
+    journey.govern_action(stack, built)
+    for path in READS:
+        _as_read(stack, built, path)
+    type_, id_ = _an_object(stack, built)
+    for path in (f"objects/{type_}/{id_}", f"objects/{type_}/{id_}/dashboard", "ontology"):
+        _as_read(stack, built, path)
+
+
 def test_an_escalation_says_why_it_does_not_apply(stack, built):
     got = stack.call("POST", f"/workspaces/{built.workspace}/escalations", token=built.a_token,
                      body={"action": "x", "object_id": "y", "denying_rule": "z"})
     assert got.status == 404
     assert "no workspace named" not in got.json()["detail"]
+    assert "no actions yet" not in got.json()["detail"], "it can have actions now"
     got = stack.call("POST", f"/workspaces/{built.workspace}/escalations/esc-0001/decide", token=built.a_token,
                      body={"decision": "deny"})
     assert got.status == 404

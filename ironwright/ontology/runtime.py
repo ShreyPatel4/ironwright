@@ -112,6 +112,8 @@ class Ontology:
                 raise ActionError(f"{name}={v} above maximum {ptype['max']}")
             if "values" in ptype and v not in ptype["values"]:
                 raise ActionError(f"{name}={v} not one of {ptype['values']}")
+            if "max_length" in ptype and len(str(v)) > ptype["max_length"]:
+                raise ActionError(f"{name} is over {ptype['max_length']} characters")
         return v
 
     def _env(self, params_spec: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
@@ -123,6 +125,11 @@ class Ontology:
                 env[base] = self.store.get(t, params[pname]) or {}
                 env[f"{base}_keys"] = self.keys(t, params[pname])
         return env
+
+    @staticmethod
+    def _target(adef: dict[str, Any], edit: dict[str, Any], params: dict[str, Any]) -> tuple[str, str]:
+        ptype = adef["params"][edit["object"]]
+        return (ptype["type"] if isinstance(ptype, dict) else ptype), params[edit["object"]]
 
     def masked(self, obj: dict[str, Any] | None, principal: str) -> dict[str, Any] | None:
         """Property-level masking: fields listed as sensitive are hidden unless policy allows
@@ -163,7 +170,9 @@ class Ontology:
     # ---------------- actions ----------------
     def act(self, action: str, params: dict[str, Any], actor: str, on_behalf_of: str | None = None,
             idempotency_key: str | None = None, approved_by: str | None = None,
-            evidence: list[str] | None = None) -> dict[str, Any]:
+            evidence: list[str] | None = None, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        """context is extra env for policy only (a tenant passes the caller's role).
+        It can never override what act() itself puts in the env."""
         adef = self.spec.get("actions", {}).get(action)
         if not adef:
             raise ActionError(f"unknown action {action}")
@@ -197,7 +206,7 @@ class Ontology:
             # The env carries a UTC clock so a time-bound rule (an escalation
             # grant's `now < 'date'`) can evaluate; absent a clock it fails closed.
             decision = self.policy.authorize(actor, f"action:{action}",
-                                             {**env, "principal": actor,
+                                             {**(context or {}), **env, "principal": actor,
                                               "approved_by": approved_by,
                                               "now": datetime.now(timezone.utc).isoformat()})
             if not decision.allowed:
@@ -212,6 +221,8 @@ class Ontology:
                            if p not in params and not (isinstance(t, dict) and t.get("optional"))]
                 if missing:
                     raise ActionError(f"missing params {missing}")
+                if adef.get("declared_params_only") and (extra := sorted(set(params) - set(adef["params"]))):
+                    raise ActionError(f"unknown params {', '.join(extra)[:200]}")
             except (ActionError, ValueError) as e:
                 sp.event("invalid_params", error=str(e))
                 return finish("rejected", f"invalid parameters: {e}", policy=decision.to_dict())
@@ -228,6 +239,13 @@ class Ontology:
                     sp.event("precondition_failed", check=pc["when"])
                     return finish("rejected", f"precondition failed: {pc.get('message', pc['when'])}",
                                   policy=decision.to_dict())
+
+            # A rebuild finds an edited object by the source keys its build recorded. A store built
+            # before builds recorded them would lose the edit at the next run, so it runs first.
+            if self.pack.is_tenant and not all(self.store.keys_of(*self._target(adef, ed, clean))
+                                               for ed in adef.get("edits", [])):
+                return finish("rejected", "run the pipeline once first: this object was built before I kept "
+                                          "what a run needs to hold on to a change", policy=decision.to_dict())
 
             if adef.get("requires_approval") and not approved_by:
                 sp.event("approval_required", roles=adef.get("approver_roles", []))
@@ -250,6 +268,8 @@ class Ontology:
                 if "_prov" in obj:
                     new["_prov"] = obj["_prov"]
                 self.store.upsert(t, oid, new, obj.get("_title", oid), changed_by=actor, action_run=run_id)
+                if self.pack.is_tenant:  # a run builds objects again from the files, and puts this back
+                    self.store.record_edit(t, oid, actor, run_id, {p: new[p] for p in ed["set"]})
                 after[oid] = new
                 touched.append({"type": t, "id": oid})
             created = None

@@ -87,10 +87,10 @@ def _workspace(name: str) -> tuple[str, Path]:
 
 
 def _workspace_for(name: str, c: Ctx) -> tuple[str, Path]:
-    """What a route takes. A tenant workspace has no actions to escalate, and its slug is
+    """What a route takes. A tenant workspace has no escalations, and its slug is
     only unique inside its org, so it must never reach the bare-name lookup above."""
     if is_tenant(name, c):
-        raise HTTPException(404, "your own workspace has no actions yet, so it has nothing to escalate")
+        raise HTTPException(404, "your own workspace has no escalations; an owner or admin decides who may ask for an action")
     return _workspace(name)
 
 
