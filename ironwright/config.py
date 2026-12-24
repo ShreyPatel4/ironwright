@@ -44,7 +44,8 @@ def safe_child(root: Path, name: str, pattern: re.Pattern[str] = SAFE_NAME) -> P
         raise UnsafePath(f"unsafe name: {name!r}")
     child = Path(root).resolve() / name
     try:
-        if child.resolve() != child:
+        # is_symlink first: from Python 3.13 on, resolve() returns a symlink loop instead of raising.
+        if child.is_symlink() or child.resolve() != child:
             raise UnsafePath(f"{name!r} is a symlink, refused")
     except (OSError, RuntimeError) as e:  # a symlink loop
         raise UnsafePath(f"{name!r} does not resolve: {e}") from e
