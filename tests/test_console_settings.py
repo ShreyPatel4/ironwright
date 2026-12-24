@@ -367,6 +367,28 @@ def _org_row(org_id: str):
         return con.execute(sa.select(db.orgs).where(db.orgs.c.id == org_id)).first()
 
 
+def test_a_slow_answer_to_an_old_filter_does_not_cover_the_new_one(browser, stack):
+    owner = stack.signup()
+    page = open_settings(browser, stack, owner)
+    tab(page, "Audit")
+    rows = page.locator("tbody tr")
+    expect()(rows.first).to_contain_text("auth.signup")
+    stack.join(owner, "m@acme.test", "member")
+    page.get_by_role("button", name="Verify the chain").click()
+    expect()(rows).to_have_count(3)
+    held = []
+    page.route("**/audit/chain?*action=member.join*", lambda route: held.append(route))
+    page.get_by_label("Filter by action").select_option("member.join")
+    page.wait_for_timeout(300)
+    page.get_by_label("Filter by action").select_option("member.invite")
+    expect()(rows).to_have_count(1)
+    expect()(rows.first).to_contain_text("member.invite")
+    with page.expect_response("**/audit/chain?*action=member.join*"):
+        held[0].continue_()
+    page.wait_for_timeout(300)
+    expect()(rows.first).to_contain_text("member.invite")
+
+
 def test_the_sidebar_holds_its_badge_and_principal(browser, stack):
     owner = stack.signup()
     _tenant_workspace(owner["org_id"])

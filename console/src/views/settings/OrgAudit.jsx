@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api.js";
 import { Err } from "../../components.jsx";
 
@@ -12,10 +12,14 @@ export default function OrgAudit({ slug }) {
   const [action, setAction] = useState("");
   const [err, setErr] = useState(null);
 
+  const latest = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++latest.current;  // a slow answer to an older filter must not cover this one
     setErr(null);
-    try { setGot(await api.auditChain(slug, { actor, action })); }
-    catch (e) { setErr(e); }
+    try {
+      const answer = await api.auditChain(slug, { actor, action });
+      if (mine === latest.current) setGot(answer);
+    } catch (e) { if (mine === latest.current) setErr(e); }
   }, [slug, actor, action]);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
