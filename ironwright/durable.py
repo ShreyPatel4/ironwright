@@ -404,6 +404,9 @@ def _other_store(org_id: str, generation: int) -> int:
     except OSError as e:
         raise Unavailable(f"object store did not answer: {type(e).__name__}") from e
     if there is not None:
+        found = _check_manifest(org_id, there)
+        if found["generation"] == generation + 1 and _is_ours(org_id, found):
+            return generation  # the first send landed and stopped short; persist() picks it up
         raise Elsewhere(f"org {org_id} has a snapshot in this store and other state on this disk")
     return generation
 
@@ -508,7 +511,9 @@ def persist(org_id: str) -> int | None:
             if remote["generation"] != gen + 1 or not _is_ours(org_id, remote):
                 raise Elsewhere(f"org {org_id} is at generation {remote['generation']} in the store and {gen} here")
             # This disk committed it and stopped before it wrote that down.
+            # Written down now, before the next intent replaces the one that proves it.
             gen, state = remote["generation"], {"manifest": remote, "index": state["index"]}
+            _write_marker(org_id, gen, remote, state["index"])
         elif remote is None:  # emptied: nothing of what this disk sent can be assumed to be there
             state = {"manifest": {}, "index": {}}
         resend = gen > 0 and not state["manifest"]

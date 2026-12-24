@@ -796,3 +796,52 @@ def test_the_first_send_of_an_org_waits_for_a_busy_store_too(env, monkeypatch):
     with pytest.raises(durable.DurableError, match="busy"):
         durable.persist(ORG_A)
     assert not (org_prefix(env, ORG_A) / "manifest.json").exists()
+
+
+def _fail_once(monkeypatch, name: str) -> None:
+    real, left = getattr(durable.Store, name), [1]
+
+    def once(self, *a):
+        if left:
+            left.pop()
+            raise OSError("the store is down")
+        return real(self, *a)
+
+    monkeypatch.setattr(durable.Store, name, once)
+
+
+def test_two_failures_in_a_row_do_not_make_a_disk_forget_its_own_commit(env, monkeypatch):
+    write(ORG_A, "a", "1\n")
+    durable.persist(ORG_A)
+    write(ORG_A, "b", "1\n")
+    _fail_once(monkeypatch, "list")  # the commit landed, the cleanup after it did not
+    with pytest.raises(OSError):
+        durable.persist(ORG_A)
+    write(ORG_A, "c", "1\n")
+    _fail_once(monkeypatch, "put")
+    with pytest.raises(OSError):
+        durable.persist(ORG_A)
+    # The same again with the blob already over there, so that it is the manifest that fails.
+    _fail_once(monkeypatch, "copy")
+    with pytest.raises(OSError):
+        durable.persist(ORG_A)
+    assert durable.persist(ORG_A) == 3
+    wipe(env)
+    durable.ensure_hydrated(ORG_A)
+    assert set(tree(ORG_A)) == {"a", "b", "c"}
+
+
+def test_a_first_send_to_a_new_bucket_that_stops_short_is_picked_up(env, monkeypatch):
+    write(ORG_A, "a", "1\n")
+    durable.persist(ORG_A)
+    _point_at(env, monkeypatch, "fresh")
+    write(ORG_A, "b", "1\n")
+    _fail_once(monkeypatch, "list")
+    with pytest.raises(OSError):
+        durable.persist(ORG_A)
+    assert durable.ensure_hydrated(ORG_A) == 1
+    write(ORG_A, "c", "1\n")
+    assert durable.persist(ORG_A) == 3
+    wipe(env)
+    durable.ensure_hydrated(ORG_A)
+    assert set(tree(ORG_A)) == {"a", "b", "c"}
