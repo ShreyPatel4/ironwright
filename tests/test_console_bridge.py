@@ -130,6 +130,7 @@ def test_an_approval_that_did_not_finish_can_be_tried_again_on_screen(browser, h
     row = page.get_by_role("table", name="queue")
     assert "approved, not finished" in row.inner_text()
     row.get_by_role("button", name="Open card").click()
+    card.get_by_role("button", name="Try again").wait_for()
     assert card.get_by_role("button", name="Approve").count() == 0
     assert card.get_by_role("button", name="Reject").count() == 1
     card.get_by_role("button", name="Try again").click()
