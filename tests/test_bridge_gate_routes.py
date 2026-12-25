@@ -293,6 +293,25 @@ def test_a_half_swapped_change_cannot_be_rejected_only_finished(client, monkeypa
     assert "sha256" in next(silver.glob("*policies.sql")).read_text()
 
 
+def test_an_unfinished_card_never_refuses_both_answers(client, monkeypatch):
+    """One table came to match the change by another road, and one moved on. A retry is refused
+    then, so a reject has to work."""
+    from ironwright.bridge import gate
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    silver = workspace(client, owner) / "models" / "silver"
+    (silver / "01_claims.sql").write_text((silver / "01_claims.sql").read_text() + "-- older\n")
+    card = _card(client, owner, start_run(client, owner))
+    with monkeypatch.context() as m:
+        m.setattr(gate, "swap_models", lambda *a: (_ for _ in ()).throw(OSError(28, "full")))
+        decide(client, admin, card)
+    assert _rewrite(client, owner, policies={"premium": "yearly_premium"}).json()["gated"] is False
+    assert decide(client, admin, card).status_code == 422
+    r = decide(client, admin, card, "reject", "draft it again")
+    assert r.status_code == 200 and r.json()["run"]["state"] == "escalated", r.text
+
+
 def test_the_swap_works_on_a_volume_without_hard_links(tmp_path, monkeypatch):
     import os
 

@@ -166,8 +166,11 @@ def post_decide(name: str, card_id: str, body: DecideBody, c: CtxDep) -> dict[st
     sup = _supervisor(c, name, store, run["sample_rows"])
     if body.decision == "approve":
         _could_promote(c, card, run, sup)
-    elif gate.unfinished(card, run) and gate.partly_live(card, sup.live_models(run["layer"]), run["change"]["models"]):
-        raise HTTPException(422, "this change is live already, or part of it is. Try again, and I finish it")
+    elif gate.unfinished(card, run):
+        now = card, sup.live_models(run["layer"]), run["change"]["models"]
+        # Only when a retry can finish it. Otherwise the card would refuse both answers.
+        if gate.partly_live(*now) and not gate.moved(*now):
+            raise HTTPException(422, "this change is live already, or part of it is. Try again, and I finish it")
     try:
         rec = gate.decide(store, card_id, by=c.principal, role=c.role, decision=body.decision,
                           content_hash=body.content_hash, reason=body.reason)
