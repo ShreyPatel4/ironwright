@@ -243,6 +243,69 @@ def test_a_crash_after_the_change_went_live_can_be_finished(client, monkeypatch)
     assert len(rows) == 1
 
 
+def test_a_retry_writes_again_when_the_live_models_are_not_the_approved_ones(client, monkeypatch):
+    """The promotion wrote, kept its key and died. The board must not say observed over a raw model."""
+    from ironwright.bridge import gate
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    policies = next((d / "models" / "silver").glob("*policies.sql"))
+    raw = policies.read_text()
+    card = _card(client, owner, start_run(client, owner))
+    real = gate.transition
+
+    def dies(store, run_id, to, *a, **k):
+        if to == gate.State.PROMOTED:
+            raise OSError("killed")
+        return real(store, run_id, to, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(gate, "transition", dies)
+        decide(client, admin, card)
+    assert "sha256" in policies.read_text()
+    assert _rewrite(client, owner).json()["gated"] is True and "sha256" in policies.read_text()
+    policies.write_text(raw)  # by any other road
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+    assert "sha256" in policies.read_text()
+
+
+def test_a_half_swapped_change_cannot_be_rejected_only_finished(client, monkeypatch):
+    from ironwright.bridge import gate
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    silver = d / "models" / "silver"
+    (silver / "01_claims.sql").write_text((silver / "01_claims.sql").read_text() + "-- older\n")
+    card = _card(client, owner, start_run(client, owner))
+
+    def killed(folder, files):
+        (folder / "01_claims.sql").write_text(files["01_claims.sql"])
+        raise OSError("killed")
+
+    with monkeypatch.context() as m:
+        m.setattr(gate, "swap_models", killed)
+        decide(client, admin, card)
+    r = decide(client, admin, card, "reject", "no")
+    assert r.status_code == 422 and "part of it" in r.json()["detail"]
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+    assert "sha256" in next(silver.glob("*policies.sql")).read_text()
+
+
+def test_the_swap_works_on_a_volume_without_hard_links(tmp_path, monkeypatch):
+    import os
+
+    from ironwright.bridge import gate
+
+    folder = tmp_path / "models" / "silver"
+    folder.mkdir(parents=True)
+    (folder / "02_a.sql").write_text("old")
+    monkeypatch.setattr(os, "link", lambda *a: (_ for _ in ()).throw(OSError("not supported")))
+    gate.swap_models(folder, {"01_a.sql": "new", "03_b.sql": "b"})
+    assert {p.name: p.read_text() for p in folder.iterdir()} == {"01_a.sql": "new", "03_b.sql": "b"}
+
+
 def test_an_approval_that_never_went_live_can_be_taken_back(client, monkeypatch):
     from ironwright.bridge import gate
 

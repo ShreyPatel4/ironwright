@@ -631,6 +631,13 @@ def live_already(live: dict[str, str], models: dict[str, str]) -> bool:
     return all(live.get(n) == sql for n, sql in models.items())
 
 
+def partly_live(card: dict[str, Any], live: dict[str, str], models: dict[str, str]) -> bool:
+    """Did any table of this change go live already? A killed promotion can leave some."""
+    was, now = card.get("base") or {}, _base(live, models)
+    new = {model_table(n): hashlib.sha256(sql.encode()).hexdigest() for n, sql in models.items()}
+    return any(now[t] == new[t] != was.get(t) for t in now)
+
+
 def unfinished(card: dict[str, Any], run: dict[str, Any]) -> bool:
     """Approved by a person, and not live yet."""
     return ((card.get("decision") or {}).get("decision") == "approve" and run.get("card_id") == card["card_id"]
@@ -718,7 +725,10 @@ def swap_models(folder: Path, files: dict[str, str]) -> None:
             (new / name).write_text(sql)
             os.chmod(new / name, 0o600)
         for name in old:
-            os.link(folder / name, kept / name)
+            try:
+                os.link(folder / name, kept / name)
+            except OSError:  # a volume without hard links. Still before the first rename
+                shutil.copy2(folder / name, kept / name)
         try:
             for name in files:
                 (new / name).replace(folder / name)
@@ -763,7 +773,10 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
         key = f"promote:{run_id}:{run['content_hash']}"
         steps.append("idempotency")
         prior = store.idempotent(key)
-        if prior:
+        # A run that is still approved died after its write. The key alone proves nothing then:
+        # the models may have been written over since, and in that case it goes the whole way again.
+        done = run["state"] != State.APPROVED or live is None or live_already(live(run["layer"]), run["change"]["models"])
+        if prior and done:
             sp.event("idempotent_replay", key=key)
             if run["state"] == State.APPROVED:  # it died after the change went live, before the run said so
                 transition(store, run_id, State.PROMOTED, actor=actor, approved_by=prior["approved_by"])

@@ -166,8 +166,8 @@ def post_decide(name: str, card_id: str, body: DecideBody, c: CtxDep) -> dict[st
     sup = _supervisor(c, name, store, run["sample_rows"])
     if body.decision == "approve":
         _could_promote(c, card, run, sup)
-    elif gate.unfinished(card, run) and gate.live_already(sup.live_models(run["layer"]), run["change"]["models"]):
-        raise HTTPException(422, "this change is live already. Try again, and I finish its record")
+    elif gate.unfinished(card, run) and gate.partly_live(card, sup.live_models(run["layer"]), run["change"]["models"]):
+        raise HTTPException(422, "this change is live already, or part of it is. Try again, and I finish it")
     try:
         rec = gate.decide(store, card_id, by=c.principal, role=c.role, decision=body.decision,
                           content_hash=body.content_hash, reason=body.reason)
@@ -210,5 +210,9 @@ def has_promoted(folder: Path, layer: str) -> bool:
     """Did a person approve what is live in this layer? Then only the gate may replace it."""
     if not (folder / "bridge").is_dir():
         return False
-    return any(r["layer"] == layer and r["state"] in (gate.State.PROMOTED, gate.State.OBSERVED)
-               for r in gate.BridgeStore(folder / "bridge").runs())
+    store = gate.BridgeStore(folder / "bridge")
+    return any(r["layer"] == layer and (
+        r["state"] in (gate.State.PROMOTED, gate.State.OBSERVED)
+        # live, and the process died before the run said so
+        or r["state"] == gate.State.APPROVED and store.idempotent(f"promote:{r['run_id']}:{r['content_hash']}"))
+        for r in store.runs())
