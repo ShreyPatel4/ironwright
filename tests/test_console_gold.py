@@ -91,3 +91,6 @@ def test_a_demo_pack_has_no_gold_step(browser, hosted):  # noqa: F811
     page.locator(".card").first.click()
     page.locator("nav.rail").get_by_role("button", name="Pipeline", exact=True).wait_for()
     assert page.locator("nav.rail").get_by_role("button", name="Gold", exact=True).count() == 0
+    page.evaluate("location.hash = location.hash.replace('/pipeline', '/gold')")  # a link still gets a reason
+    expect()(page.locator("main")).to_contain_text("made from your own files")
+    assert page.locator("main .err").count() == 0

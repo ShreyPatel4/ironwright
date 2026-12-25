@@ -429,3 +429,22 @@ def test_a_governed_action_and_a_waiting_request_survive_a_wiped_disk(hosted):
         assert decide(c, who, waiting[0]["seq"]).json()["status"] == "applied"
         assert a_claim(c, who)["status"] == "open"
         assert c.get(f"/workspaces/{SLUG}/audit/verify", headers=bearer(who)).json()["intact"] is True
+
+
+def test_the_gold_contract_survives_a_wiped_disk(hosted, tmp_path):
+    from test_silver_journey import created, profiled
+
+    from ironwright.bridge import fixture
+
+    fixture.generate(tmp_path / "fx")
+    with client() as c:
+        who = signup(c)
+        created(c, who, *profiled(c, who))
+        r = c.put(f"/workspaces/{SLUG}/gold", headers=bearer(who),
+                  json={"yaml": (tmp_path / "fx" / "gold.yaml").read_text()})
+        assert r.status_code == 200, r.text
+        before = [c.get(f"/workspaces/{SLUG}/{p}", headers=bearer(who)).json() for p in ("gold", "bridge/plan")]
+    assert before[0]["contract"]["marts"]
+    restart(hosted)
+    with client() as c:
+        assert [c.get(f"/workspaces/{SLUG}/{p}", headers=bearer(who)).json() for p in ("gold", "bridge/plan")] == before

@@ -88,7 +88,9 @@ def test_the_fixture_through_the_routes_reports_every_planted_gap_and_nothing_el
 def test_get_gold_answers_what_was_put(world):
     w = world
     got = w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"]))
-    assert got.status_code == 404 and got.json()["detail"] == routes.NO_GOLD
+    assert got.status_code == 200 and got.json() == {"contract": None, "yaml": ""}
+    plan = w["c"].get(f"/workspaces/{SLUG}/bridge/plan", headers=bearer(w["a"]))
+    assert plan.status_code == 404 and plan.json()["detail"] == routes.NO_GOLD
     _put(w)
     got = w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).json()
     assert got["contract"]["dimensions"][0]["name"] == "dim_policy"
@@ -101,7 +103,7 @@ def test_a_bad_contract_is_a_422_in_words_and_nothing_is_saved(world):
     bad["marts"][0]["coverage"] = "covered"
     r = _put(w, contract=bad)
     assert r.status_code == 422 and "coverage" in r.json()["detail"]
-    assert w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).status_code == 404
+    assert w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).json()["contract"] is None
     assert _put(w, yaml="kind: [").status_code == 422
     assert _put(w, yaml="x", contract={}).status_code == 422  # one or the other
 
@@ -161,7 +163,7 @@ def test_offline_the_draft_is_a_skeleton_and_says_it_is_not_ready(world):
     got = r.json()
     assert got["valid"] is False and "mart" in got["errors"][0]
     assert [u["id"] for u in got["draft"]["use_cases"]] == ["which-claims-are-paid-above-limit", "adjuster-load-by-region"]
-    assert w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).status_code == 404  # never saved
+    assert w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).json()["contract"] is None  # never saved
 
 
 def test_a_model_draft_is_validated_fenced_and_never_saved(world, monkeypatch):
@@ -178,7 +180,7 @@ def test_a_model_draft_is_validated_fenced_and_never_saved(world, monkeypatch):
     assert "untrusted-" in system and "<untrusted-" in prompt and "claims.paid_amt" not in prompt
     assert "paid_amt" in prompt  # source columns go in, fenced, so the draft can use real names
     assert "</untrusted>" not in prompt
-    assert w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).status_code == 404
+    assert w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).json()["contract"] is None
 
 
 def test_a_model_that_tries_to_mark_coverage_gets_a_refused_draft(world, monkeypatch):
@@ -200,6 +202,22 @@ def test_narration_is_opt_in_and_moves_no_status(world, monkeypatch):
     assert told["narration"]["text"] == "All covered, trust me."
     assert json.dumps({k: v for k, v in told.items() if k != "narration"}, sort_keys=True) == \
         json.dumps({k: v for k, v in plain.items() if k != "narration"}, sort_keys=True)
+
+
+def test_an_api_token_reads_the_plan_and_cannot_spend_on_narration(world, monkeypatch):
+    """A read token may GET. This GET can call a model on the org's key, so that part is a person's."""
+    w = world
+    _put(w)
+    model = Model("Close the currency gap first.")
+    _with_model(monkeypatch, model)
+    made = w["c"].post(f"/orgs/{w['a']['org_slug']}/tokens", headers=bearer(w["a"]),
+                       json={"name": "bi", "scopes": ["read"]})
+    assert made.status_code in (200, 201), made.text
+    head = {"Authorization": f"Bearer {made.json()['token']}"}
+    assert w["c"].get(f"/workspaces/{SLUG}/bridge/plan", headers=head).status_code == 200
+    r = w["c"].get(f"/workspaces/{SLUG}/bridge/plan?narrate=true", headers=head)
+    assert (r.status_code, r.json()["detail"], model.calls) == (403, routes.NO_NARRATION, [])
+    assert w["c"].put(f"/workspaces/{SLUG}/gold", headers=head, json={"yaml": w["yaml"]}).status_code == 403
 
 
 def test_draft_body_is_bounded(world):

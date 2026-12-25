@@ -62,6 +62,7 @@ const PACK_GROUPS = [
 ];
 // A demo pack has no gold contract of its own, so the step shows on a tenant workspace only.
 const WORKSPACE_ONLY = new Set(["gold"]);
+const WORKSPACE_ONLY_REASON = "This view is for a workspace made from your own files. This company has none of it.";
 const ORG_GROUPS = [["MAP", ["platform"]], ["ORGANIZATION", ["organization", "orgpolicy"]]];
 // A workspace from your own files has no agents yet (contract 3), so these two views have
 // nothing to show. The rail says that instead of opening them to an error. Approvals stays:
@@ -262,7 +263,8 @@ export default function App() {
   const groups = groupsFor(ws?.kind);
   // A stored view, or a link on the platform map, can name a view this workspace hides.
   const hiddenHere = ws?.kind === "workspace" && TENANT_HIDDEN.has(view);
-  const Active = hiddenHere ? null : VIEWS.find(([k]) => k === view)?.[2];
+  const notHere = !!ws && ws.kind !== "workspace" && WORKSPACE_ONLY.has(view);
+  const Active = hiddenHere || notHere ? null : VIEWS.find(([k]) => k === view)?.[2];
 
   // The list on this page can be older than the address. I look once more before I say
   // that a workspace is not there.
@@ -444,6 +446,7 @@ export default function App() {
           </>
         )}
         {hiddenHere && <p className="note">{TENANT_HIDDEN_REASON}</p>}
+        {notHere && <p className="note">{WORKSPACE_ONLY_REASON}</p>}
         {ws && Active && (
           <Active key={ws.name}
                   onDeleted={async () => { go({ at: "workspaces" }, { replace: true }); await refresh(); }}

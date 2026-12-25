@@ -73,12 +73,9 @@ export default function Gold({ ws }) {
     setErr(null);
     try {
       const g = await api.gold(ws.name);
-      setText(g.yaml); setSaved(true);
-      setReport(await api.bridgePlan(ws.name));
-    } catch (e) {
-      if (e.status === 404) { setSaved(false); setReport(null); if (!/no gold contract yet/.test(e.message)) setErr(e); }
-      else setErr(e);
-    }
+      setText(g.yaml); setSaved(!!g.contract);
+      setReport(g.contract ? await api.bridgePlan(ws.name) : null);
+    } catch (e) { setErr(e); }
   }
 
   useEffect(() => { setText(""); setDraft(null); setReport(null); load(); }, [ws.name]);

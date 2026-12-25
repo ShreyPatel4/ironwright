@@ -18,12 +18,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import auth
 from .. import workspaces_tenant as wt
 from ..llm import LLM, boundary_rule, fence_record, new_nonce, untrusted
+from ..security import tokens
 from ..tenancy import Ctx, quotas
 from . import coverage, gold, planner
 
 router = APIRouter()
 CtxDep = Annotated[Ctx, Depends(auth.ctx)]
 NOT_TENANT = "this is not one of your workspaces, so it has no gold contract"
+NO_NARRATION = "narration spends your org's model budget, so a person asks for it, not an API token"
 NO_GOLD = "no gold contract yet: write one, or draft one from your use cases"
 MAX_USE_CASES = 10
 _REPLY_CAP = 64 * 1024
@@ -50,12 +52,13 @@ def _folder(org_id: str, name: str):
         raise HTTPException(404, NOT_TENANT) from e
 
 
-def _saved(org_id: str, name: str) -> dict[str, Any]:
+def _saved(org_id: str, name: str) -> dict[str, Any] | None:
+    """The contract, or None when nobody has written one."""
     path = _folder(org_id, name) / gold.FILE
     try:
         text = wt._read_small(path, gold.FILE)
-    except FileNotFoundError as e:
-        raise HTTPException(404, NO_GOLD) from e
+    except FileNotFoundError:
+        return None
     except wt.WorkspaceError as e:
         raise HTTPException(422, str(e)) from e
     try:
@@ -75,8 +78,9 @@ def _sources(org_id: str, name: str) -> dict[str, Any]:
 
 @router.get("/workspaces/{name}/gold")
 def get_gold(name: str, c: CtxDep) -> dict[str, Any]:
+    """No contract yet is an answer, not an error: every workspace starts there."""
     contract = _saved(c.org_id, name)
-    return {"contract": contract, "yaml": gold.dump(contract)}
+    return {"contract": contract, "yaml": gold.dump(contract) if contract else ""}
 
 
 @router.put("/workspaces/{name}/gold")
@@ -94,7 +98,11 @@ def put_gold(name: str, body: GoldBody, c: CtxDep) -> dict[str, Any]:
 
 @router.get("/workspaces/{name}/bridge/plan")
 def get_plan(name: str, c: CtxDep, narrate: bool = False) -> dict[str, Any]:
+    if narrate and c.principal.startswith(tokens.SERVICE):
+        raise HTTPException(403, NO_NARRATION)
     contract = _saved(c.org_id, name)
+    if contract is None:
+        raise HTTPException(404, NO_GOLD)
     report = coverage.plan(contract, _sources(c.org_id, name))
     if narrate:
         report = coverage.narrate(report, _model(c))
