@@ -52,6 +52,8 @@ const VIEWS = [
 ];
 const VIEW_KEYS = VIEWS.map(([k]) => k);
 const labelOf = (view) => VIEWS.find(([k]) => k === view)?.[1];
+// The address this moment. Work that ends late asks this, because its own render is old by then.
+const whereNow = () => parse(location.hash, VIEW_KEYS);
 const firstView = (w) => (w.kind === "organization" ? "organization" : "pipeline");
 const PACK_GROUPS = [
   ["MAP", ["platform"]],
@@ -178,6 +180,11 @@ export default function App() {
       setOnboarded();
       if (route.at === "setup") go({ at: null }, { replace: true });
     }
+    // An invite can move an open console to another org. The old org's list goes at once.
+    if (session && (session.org_id !== s.org_id || session.user_id !== s.user_id)) {
+      asking.current += 1;
+      setWorkspaces(null);
+    }
     setSession(kept);
   }
   function forget() {
@@ -290,7 +297,7 @@ export default function App() {
   const openView = useCallback((v) => go({ at: "ws", ws: wsName, view: v }), [go, wsName]);
   function openWorkspace(w, v = null) {
     // A short link is half an address. The answer replaces it, or Back would ask again.
-    go({ at: "ws", ws: w.name, view: v ?? firstView(w) }, { replace: route.at === "short" });
+    go({ at: "ws", ws: w.name, view: v ?? firstView(w) }, { replace: whereNow().at === "short" });
   }
   const setStep = useCallback((tab, how) => go({ at: "setup", tab }, how), [go]);
 
@@ -447,7 +454,8 @@ export default function App() {
               setOrgFormOpen(false);
               const w = await refresh();
               const created = w.find((x) => x.name === name);
-              if (created) openWorkspace(created);
+              // It can take a while. If you moved on, you stay where you are.
+              if (created && ["workspaces", "short"].includes(whereNow().at)) openWorkspace(created);
             }} startOpen={orgFormOpen} />
             <p className="note" style={{ marginTop: 16 }}>
               Want your own data in here? <a href="#setup" onClick={(e) => { e.preventDefault(); go({ at: "setup" }); }}>
@@ -461,7 +469,7 @@ export default function App() {
           <Active key={ws.name}
                   onDeleted={async () => {
                     // The delete can end after you moved on, and then you stay where you are.
-                    if (parse(location.hash, VIEW_KEYS).ws === ws.name) go({ at: "workspaces" }, { replace: true });
+                    if (whereNow().ws === ws.name) go({ at: "workspaces" }, { replace: true });
                     await refresh();
                   }}
                   refresh={refresh} setView={openView} ws={ws} />
