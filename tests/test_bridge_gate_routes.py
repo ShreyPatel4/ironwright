@@ -288,13 +288,13 @@ def _by_spec(c, who, d):
     assert r.status_code == 200, r.text
 
 
-def _by_redraft(c, who, d):
+def _by_redraft(c, who, d, job_as=None):
     head = (UPLOADS / "claims.csv").read_text(encoding="utf-8-sig").splitlines()[0]
     body = "\n".join([head, *(f"C-{i},P-100,{i},2026-01-0{i % 9 + 1},open," for i in range(1, 40))]) + "\n"
     up = c.post("/uploads", headers=bearer(who), files=[("files", ("claims.csv", body.encode(), "text/csv"))]).json()
     r = c.post(f"/workspaces/{SLUG}/sources/claims/versions", headers=bearer(who), json={"upload": f"{up['id']}/claims.csv"})
     assert r.status_code == 201, r.text
-    job = c.post("/jobs", headers=bearer(who), json={"workspace": SLUG, "kind": "silver_draft"})
+    job = c.post("/jobs", headers=bearer(job_as or who), json={"workspace": SLUG, "kind": "silver_draft"})
     Worker(JobStore()).run_once(job.json()["id"])
 
 
@@ -310,6 +310,97 @@ def test_changing_a_source_makes_you_an_author_too(client, how):
     assert decide(client, bo, card).status_code == 422
     if card["kind"] == "promotion":
         assert decide(client, cy, card).json()["run"]["state"] == "observed"
+
+
+def _new_version(c, who, source="claims"):
+    body = (UPLOADS / "claims.csv").read_bytes()
+    up = c.post("/uploads", headers=bearer(who), files=[("files", ("claims.csv", body, "text/csv"))]).json()
+    return c.post(f"/workspaces/{SLUG}/sources/{source}/versions", headers=bearer(who), json={"upload": f"{up['id']}/claims.csv"})
+
+
+def test_your_own_token_does_not_hide_you(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo, cy = join_as(client, owner, "bo", "admin"), join_as(client, owner, "cy", "admin")
+    d = workspace(client, owner)
+    made = client.post(f"/orgs/{owner['org_slug']}/tokens", headers=bearer(bo), json={"name": "t", "scopes": ["run"]})
+    assert made.status_code in (200, 201), made.text
+    first = _card(client, owner, start_run(client, owner))
+    _by_redraft(client, cy, d, job_as=made.json())     # Cy brings the file, Bo's token redrafts from it
+    card = _card(client, owner, decide(client, bo, first, "reject", reason="again").json()["run"])
+    assert f"user:{bo['user_id']}" in card["chosen_by"]
+    assert decide(client, bo, card).status_code == 422
+
+
+def test_a_run_asked_for_during_a_source_change_waits_for_it(client, monkeypatch):
+    """It must not start from the old source and record the change as already seen."""
+    import threading
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    workspace(client, owner)
+    real, out, waited = wt.add_source_version, [], []
+    run = threading.Thread(target=lambda: out.append(start_run(client, owner)))
+
+    def slow(*a, **k):
+        run.start()
+        run.join(0.7)
+        waited.append(run.is_alive())
+        return real(*a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(wt, "add_source_version", slow)
+        assert _new_version(client, bo).status_code == 201
+    run.join(60)
+    assert waited == [True]
+    # Ann's run saw Bo's source, so Bo is no late author. Ann's own later change names only Ann.
+    _rewrite(client, owner, policies={"holder": "policy_holder"})
+    card = _card(client, owner, decide(client, bo, _card(client, owner, out[0]), "reject", reason="x").json()["run"])
+    assert card["chosen_by"] == [f"user:{owner['user_id']}"]
+
+
+def test_a_known_author_does_not_cover_for_an_unknown_one(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    first = _card(client, owner, start_run(client, owner))
+    spec = yaml.safe_load((d / "workspace.yaml").read_text())
+    spec["sources"][0]["columns"].pop()
+    (d / "workspace.yaml").write_text(yaml.safe_dump(spec, sort_keys=False))
+    _rewrite(client, owner, policies={"holder": "policy_holder"})
+    card = _card(client, owner, decide(client, bo, first, "reject", reason="x").json()["run"])
+    assert set(card["chosen_by"]) == {"unknown", f"user:{owner['user_id']}"}
+    assert decide(client, bo, card).status_code == 422
+
+
+def test_a_refused_change_makes_nobody_an_author(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    assert _new_version(client, bo, "ghost").status_code == 404
+    assert json.loads((d / "silver_draft.json").read_text())["chose"] == {}
+    (d / "silver_draft.json").write_text("{oops")
+    assert _new_version(client, bo).status_code == 422
+
+
+def test_a_log_that_cannot_be_read_stops_a_decision_before_it_starts(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    log = d / "bridge" / "audit.jsonl"
+    log.write_bytes(b"{oops\n" + log.read_bytes())
+    assert decide(client, admin, card).status_code == 422
+    assert _card(client, owner, card)["decision"] is None
+
+
+def test_a_forbid_with_a_condition_leaves_the_permit_on_offer(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner, permit=False)
+    (d / "policies.yaml").write_text(yaml.safe_dump({"rules": [
+        {"id": "payroll", "effect": "forbid", "principal": "*", "action": "action:bridge.*", "when": "'payroll' in tables"}]}))
+    assert _said(client, owner)["per_change"] == [] and _permit(client, owner, True).status_code == 200
+    assert _said(client, owner)["per_change"] == ["payroll"]
+    assert decide(client, admin, _card(client, owner, start_run(client, owner))).json()["run"]["state"] == "observed"
 
 
 def test_a_change_with_no_name_on_it_can_be_approved_by_nobody(client):

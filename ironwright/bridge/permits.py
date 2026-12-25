@@ -27,10 +27,11 @@ def rule(layer: str) -> dict[str, str]:
             "action": f"action:bridge.promote.{layer}"}
 
 
-def _per_change(rules: list[dict[str, Any]], layer: str) -> list[str]:
-    """Rules about this permit that carry a `when`. They depend on the change, so only a card
-    can say what they mean for it."""
-    return [str(r.get("id", r["action"])) for r in rules if r.get("when")
+def _per_change(rules: list[dict[str, Any]], layer: str, allowed: bool) -> list[str]:
+    """Rules with a `when` that could turn the general answer around for one change: a forbid
+    when it is yes, a permit when it is no. Only a card can say what they mean for it."""
+    turns = "forbid" if allowed else "permit"
+    return [str(r.get("id", r["action"])) for r in rules if r.get("when") and r["effect"] == turns
             and fnmatch(AGENTS[layer], r.get("principal", "*")) and fnmatch(rule(layer)["action"], r["action"])]
 
 
@@ -42,7 +43,7 @@ def state(policies: dict[str, Any], layer: str) -> dict[str, Any]:
     forbidden = not decision.allowed and bool(decision.matched)
     return {"layer": layer, "agent": AGENTS[layer], "rule": rule(layer), "allowed": decision.allowed,
             "reason": decision.reason, "forbidden": forbidden, "given": rule(layer) in rules,
-            "per_change": [] if forbidden else _per_change(rules, layer)}
+            "per_change": [] if forbidden else _per_change(rules, layer, decision.allowed)}
 
 
 def states(org_id: str, slug: str) -> list[dict[str, Any]]:

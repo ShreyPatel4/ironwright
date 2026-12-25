@@ -690,6 +690,10 @@ def _decide(store: BridgeStore, card_id: str, by: str, role: str, decision: str,
            reason: str = "") -> dict[str, Any]:
     if decision not in ("approve", "reject"):
         raise GateError("decision must be approve or reject")
+    try:
+        store.audit_rows()
+    except ValueError as e:  # the run would move first and its audit row would then fail
+        raise GateError("this workspace's audit log cannot be read, so I recorded nothing") from e
     card = store.card(card_id)
     run = store.run(card["run_id"])
     if unfinished(card, run) and decision == "approve" and content_hash == card["content_hash"]:
