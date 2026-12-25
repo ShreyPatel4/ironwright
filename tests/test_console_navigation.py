@@ -7,10 +7,18 @@ app, over workspaces made from the retail example and an org of the caller's own
 from __future__ import annotations
 
 import re
+import threading
+import time
 
 import cookie_session
 import pytest
-from test_console_settings import PASSWORD, browser, console_dist, expect, stack  # noqa: F401
+import uvicorn
+from test_console_settings import PASSWORD, Stack, browser, console_dist, expect, stack  # noqa: F401
+
+from ironwright import basepath
+from ironwright.api import harden
+from ironwright.platform_api import create_platform_app
+from ironwright.tenancy import db
 
 DOOR = "Enter the console"
 
@@ -146,6 +154,11 @@ def test_a_short_link_names_only_the_view(browser, stack, org):  # noqa: F811
     expect()(page.locator("main")).to_contain_text("Pick a workspace to open Ask")
     card(page, "south").click()
     is_on(page, "Ask", "#w/south/ask")
+    rail(page, "Loads").click()
+    page.go_back()
+    is_on(page, "Ask", "#w/south/ask")
+    page.go_back()  # the question is answered, so Back passes it by
+    expect()(page).to_have_url("about:blank")
     page.goto(f"{stack.base}/console/#audit")
     is_on(page, "Audit", "#w/south/audit")
 
@@ -287,3 +300,128 @@ def test_a_link_that_leads_nowhere_offers_the_way_to_your_workspaces(browser, st
     page.get_by_role("button", name="See your workspaces").click()
     is_on(page, "Workspaces", "#workspaces")
     expect()(card(page, "south")).to_be_visible()
+
+
+def test_back_to_the_list_shows_what_was_made_since(browser, stack, org):  # noqa: F811
+    page = tab(browser, stack, org, "#workspaces")
+    expect()(card(page, "north")).to_be_visible()
+    card(page, "north").click()
+    make(stack, org, "fresh")
+    page.go_back()
+    expect()(card(page, "fresh")).to_be_visible()
+
+
+def test_a_new_organization_opens_by_itself(browser, stack):  # noqa: F811
+    """The server puts the org's id in front of the name you typed."""
+    page = tab(browser, stack, stack.signup(), "#workspaces")
+    page.get_by_role("button", name="New organization").click()
+    page.get_by_label("workspace name").fill("orgy")
+    page.get_by_label("stores (4 to 64)").fill("4")
+    page.get_by_role("button", name="Create", exact=True).click()
+    expect()(page).to_have_url(re.compile("#w/o[0-9a-f]{8}-orgy/organization$"), timeout=60_000)
+
+
+def test_a_delete_that_ends_after_you_moved_on_leaves_you_there(browser, stack, org):  # noqa: F811
+    r = stack.http.post("/workspaces", headers={"Authorization": f"Bearer {org['token']}"}, timeout=60,
+                        json={"name": "shop", "archetype": "regional_retail_chain", "size": 4, "seed": 1})
+    assert r.status_code in (200, 201), r.text
+    page = tab(browser, stack, org, f"#w/{r.json()['name']}/organization")
+    held = []
+    page.route("**/workspaces/*", lambda x: held.append(x) if x.request.method == "DELETE" else x.continue_())
+    page.get_by_role("button", name="Delete organization").click()
+    page.get_by_role("button", name="Click again to delete this organization").click()
+    page.wait_for_timeout(300)
+    assert held, "the delete was never asked for"
+    page.evaluate("location.hash = '#w/north/audit'")
+    is_on(page, "Audit", "#w/north/audit")
+    with page.expect_response(lambda x: x.request.method == "GET" and x.url.endswith("/workspaces")):
+        held[0].continue_()
+    page.wait_for_timeout(300)
+    is_on(page, "Audit", "#w/north/audit")
+
+
+def test_a_step_that_ends_after_you_went_back_leaves_you_there(browser, stack):  # noqa: F811
+    page = tab(browser, stack, stack.signup(), "#setup")
+    page.get_by_label("Choose files").set_input_files(
+        {"name": "orders.csv", "mimeType": "text/csv", "buffer": b"order_id,total\n1,10\n2,20\n"})
+    page.get_by_role("button", name="Upload and profile").click()
+    page.get_by_role("button", name="Continue to Map").click(timeout=60_000)
+    held = []
+    page.route("**/workspaces", lambda x: held.append(x) if x.request.method == "POST" else x.continue_())
+    page.get_by_label("workspace name").fill("mine")
+    page.get_by_role("button", name="Create the workspace").click()
+    page.wait_for_timeout(300)
+    page.go_back()
+    expect()(page.get_by_role("heading", name="Profile")).to_be_visible()
+    held[0].continue_()
+    expect()(page.get_by_role("button", name="5 Run")).to_be_enabled()  # the wizard knows it is done
+    expect()(page).to_have_url(re.compile("#setup/profile$"))
+
+
+def test_a_list_that_answers_after_sign_out_is_not_shown_to_the_next_person(browser, stack, org):  # noqa: F811
+    stack.signup("other@b.test", "Other Org")
+    page = tab(browser, stack, org, "#w/north/ask")
+    is_on(page, "Ask", "#w/north/ask")
+    held = []
+
+    def hold(x):
+        # The answer is A's: fetched now, delivered later.
+        if x.request.method == "GET" and not held:
+            held.append((x, x.fetch()))
+        else:
+            x.continue_()
+
+    page.route("**/workspaces", hold)
+    rail(page, "Workspaces").click()
+    page.get_by_text("sign out", exact=True).click()
+    page.get_by_label("email").fill("other@b.test")
+    page.get_by_label("password").fill(PASSWORD)
+    page.get_by_role("button", name=DOOR).click()
+    expect()(page.locator("nav.rail, nav[aria-label=steps]").first).to_be_visible()
+    route, answer = held[0]
+    route.fulfill(response=answer)
+    page.evaluate("location.hash = '#workspaces'")
+    expect()(page.locator("button.card").first).to_be_visible()
+    page.wait_for_timeout(300)
+    expect()(card(page, "north")).to_have_count(0)
+
+
+@pytest.fixture()
+def under_a_prefix(console_dist, monkeypatch, tmp_path):  # noqa: F811
+    """The console at /projects/ironwright/app/console, with no slash at the end, as on the site."""
+    monkeypatch.setenv("IRONWRIGHT_BASE_PATH", "/projects/ironwright/app")
+    monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path))
+    monkeypatch.delenv("IRONWRIGHT_DEV_OPEN", raising=False)
+    monkeypatch.delenv("IRONWRIGHT_DB_URL", raising=False)
+    server = uvicorn.Server(uvicorn.Config(basepath.mount(harden(create_platform_app())), host="127.0.0.1", port=0,
+                                           log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while not server.started:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    yield Stack(f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}/projects/ironwright/app")
+    server.should_exit = True
+    thread.join(10)
+    db.dispose_current()
+
+
+def test_addresses_keep_the_path_the_page_came_from(browser, under_a_prefix):  # noqa: F811
+    s = under_a_prefix
+    who = s.signup()
+    context = browser.new_context()
+    context.add_cookies([{"name": cookie_session.COOKIE, "value": who["token"], "url": s.base, "httpOnly": True,
+                          "secure": True, "sameSite": "Lax"}])
+    context.add_init_script("localStorage.setItem('iw.onboarded', '1');")
+    page = context.new_page()
+    page.goto(f"{s.base}/console")
+    here = page.url.split("#")[0]
+    expect()(page).to_have_url(here + "#workspaces")
+    rail(page, "Settings").click()
+    expect()(page).to_have_url(here + "#settings")
+    page.go_back()
+    expect()(page).to_have_url(here + "#workspaces")
+    page.reload()
+    expect()(rail(page, "Workspaces")).to_have_attribute("aria-current", "true")
+    expect()(page).to_have_url(here + "#workspaces")

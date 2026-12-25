@@ -178,8 +178,8 @@ def draft_gold(name: str, body: DraftBody, c: CtxDep) -> dict[str, Any]:
         text, model = _draft_with(llm, body.use_cases, sources)
         note = "A model drafted this from your use cases and source column names. Read it before you save it."
         try:
-            draft = yaml.safe_load(_reply_yaml(text)) if text else None
-        except yaml.YAMLError:
+            draft = gold.load(_reply_yaml(text)) if text else None
+        except gold.GoldError:
             draft = None
         if not isinstance(draft, dict):
             draft = _skeleton(body.use_cases)

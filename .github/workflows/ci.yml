@@ -55,6 +55,11 @@ jobs:
         run: |
           pytest -q -rs tests/e2e/test_tenant_views.py | tee views.txt
           ! grep -q SKIPPED views.txt
+      # These skip in the test job, which has no browser, and a skip there is not red.
+      - name: The console's own screens, in a browser
+        run: |
+          pytest -q -rs tests/test_console_*.py | tee console.txt
+          ! grep -q SKIPPED console.txt
       - name: The wizard under coconutlabs.org's path, behind a rewrite like Vercel's
         run: |
           pytest -q -rs tests/e2e/test_wizard_under_prefix.py | tee prefix.txt
