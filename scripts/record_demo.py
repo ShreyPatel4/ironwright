@@ -522,20 +522,26 @@ class Film:
         self.say()
 
     def beat_isolation(self) -> None:
+        title = self.workspace_title()  # what the list shows; it never shows the slug
         self.sign_out()
         self._quiet()
         self.sign_in(*self.rival)
         self._see(self.button("Go to the console"))
         self.click(self.button("Go to the console"))
         self._see(self.heading("Workspaces"))
-        if self.page.get_by_text(self.workspace).count():
-            raise BeatFailed("Rival Co can see Northwind's workspace")
+        self._see(self.page.locator("button.card").first)  # an empty page before the list proves nothing
+        status, listed = self.api("GET", "/workspaces")
+        if status != 200 or self.workspace in [w["name"] for w in listed] or self.page.get_by_text(title).count():
+            raise BeatFailed(f"Rival Co can see Northwind's workspace, or the list answered {status}")
         self.say()
         self.refusals_expected = True
         try:  # Rival's own session cookie goes with it, as in any tab
             seen = self.page.goto(f"{self.base}/uploads/{self.upload_id}")
             if seen.status != 404:
                 raise BeatFailed(f"Rival Co read Northwind's upload: {seen.status}")
+            never = self.api("GET", f"/uploads/{secrets.token_hex(len(str(self.upload_id)) // 2)}")
+            if never != (seen.status, seen.json()):  # the caption says it is the same answer
+                raise BeatFailed(f"an id that never existed answers differently: {never}")
             # The server's CSP refuses a style tag, and it is right to. Setting a property is allowed.
             self.page.evaluate("""line => {
               document.body.style.cssText = 'font:500 22px Menlo,monospace;padding:48px';

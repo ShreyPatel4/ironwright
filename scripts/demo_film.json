@@ -28,12 +28,12 @@
       {"text": "This one is out of reach of the ontology, so I refuse and say why.", "hold": 5}
     ]},
     {"id": "action", "captions": [
-      {"text": "Now an action. I write one rule: who may ask, and that a second person approves.", "hold": 6},
+      {"text": "Now an action. I set who may ask, and that a second person approves.", "hold": 6},
       {"text": "A colleague asked for this one. It shows before and after, and nothing changes until a person decides.", "hold": 6},
       {"text": "Approved, with that person's identity on the record.", "hold": 4}
     ]},
     {"id": "audit", "captions": [
-      {"text": "Every step lands in a hash chain. The server recomputes all of it on demand.", "hold": 6}
+      {"text": "Every accept, request and decision lands in a hash chain. The server recomputes it on demand.", "hold": 6}
     ]},
     {"id": "isolation", "captions": [
       {"text": "Rival Co shares this stack. Signed in there, none of Northwind's work is listed.", "hold": 5},

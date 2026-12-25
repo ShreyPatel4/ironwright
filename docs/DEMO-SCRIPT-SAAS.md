@@ -60,10 +60,10 @@ Target 2:30. Job waits are real and get cut down to a short lead and tail. Capti
 | 0:52 | run | The job and its layers, with the L1 badge | Bronze and silver run as a background job, with quality gates on the way. The badge says L1: real files, so no planted answers to check against. I say so. |
 | 1:05 | ontology | Objects, then the Billing to AgencyBook link | I propose objects and links, each with its reason. Nothing goes live until a person accepts. |
 | 1:18 | ask | Two cited answers, one refusal | Ask a real question. Rules gather the facts, and every claim cites what it stands on. The evidence ids are what the agent really gathered. Anything else gets rewritten. This one is out of reach of the ontology, so I refuse and say why. |
-| 1:45 | action | The permit in the wizard, then the parked request in Approvals and the decision | Now an action. I write one rule: who may ask, and that a second person approves. A colleague asked for this one. It shows before and after, and nothing changes until a person decides. Approved, with that person's identity on the record. |
-| 2:00 | audit | Verify the chain | Every step lands in a hash chain. The server recomputes all of it on demand. |
-| 2:08 | isolation | Rival Co's empty list, then the raw 404 on Northwind's upload id | Rival Co shares this stack. Signed in there, none of Northwind's work is listed. Rival asks for Northwind's real upload id. It gets the same 404 as an id that never existed. |
-| 2:22 | usage | The plan and its limits | Back at Northwind: what it used today, against its plan's limits. That is the whole journey, on the same stack a customer gets. |
+| 1:45 | action | The permit in the wizard, then the parked request in Approvals and the decision | Now an action. I set who may ask, and that a second person approves. A colleague asked for this one. It shows before and after, and nothing changes until a person decides. Approved, with that person's identity on the record. |
+| 2:06 | audit | Verify the chain | Every accept, request and decision lands in a hash chain. The server recomputes it on demand. |
+| 2:14 | isolation | Rival Co's empty list, then the raw 404 on Northwind's upload id | Rival Co shares this stack. Signed in there, none of Northwind's work is listed. Rival asks for Northwind's real upload id. It gets the same 404 as an id that never existed. |
+| 2:28 | usage | The plan and its limits | Back at Northwind: what it used today, against its plan's limits. That is the whole journey, on the same stack a customer gets. |
 
 A caption that claims something has a check behind it. The profile beat fails if no join is listed,
 the ontology beat fails if the proposal has no link, and the ask beat fails if a citation is not in
