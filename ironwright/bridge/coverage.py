@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
+from functools import lru_cache
 from typing import Any
 
 from ..agents.guardrail import guard
@@ -51,6 +52,7 @@ _FLOATING = ("double", "float")
 
 # ------------------------------------------------------------------ rules
 
+@lru_cache(maxsize=20_000)  # the plan asks for every pair of a gold and a source column
 def _expand(name: str) -> str:
     return "_".join(ABBREVIATIONS.get(w, w) for w in name.split("_"))
 

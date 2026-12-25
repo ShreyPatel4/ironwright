@@ -7,6 +7,7 @@ it does not know (say `coverage: covered`) is refused rather than kept.
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Any
 
 import yaml
@@ -60,7 +61,7 @@ def _show(v: Any) -> str:
 
 def _bounded(raw: Any) -> Any:
     """Refuses what no contract needs, before anything reads it: too deep, too many values,
-    or text that cannot be written to a file."""
+    text that cannot be written to a file, or a kind of value JSON does not have."""
     left, todo = MAX_NODES, [(raw, 0)]
     while todo:
         v, depth = todo.pop()
@@ -76,6 +77,8 @@ def _bounded(raw: Any) -> Any:
                 v.encode()
             except UnicodeEncodeError as e:
                 raise GoldError("the gold contract holds a character that is not valid text") from e
+        elif isinstance(v, int) and abs(v) >= 2**63 or not (v is None or isinstance(v, (int, float, date))):
+            raise GoldError(f"the gold contract holds {_show(v)}, and it takes text, numbers, lists and mappings only")
     return raw
 
 
@@ -203,8 +206,10 @@ def _mart(raw: Any, i: int, tables: dict[str, dict[str, Any]], use_cases: set[st
     use_case = d.get("use_case")
     if use_case is not None and (not isinstance(use_case, str) or use_case not in use_cases):
         raise GoldError(f"{where}: use_case {_show(use_case)} is not one of the declared use cases")
-    rules = []
-    for j, r in enumerate(_listing(d.get("rules"), f"{where}.rules", required=False)[:MAX_RULES]):
+    rules, stated = [], _listing(d.get("rules"), f"{where}.rules", required=False)
+    if len(stated) > MAX_RULES:
+        raise GoldError(f"{where}.rules holds more than {MAX_RULES} rules")
+    for j, r in enumerate(stated):
         rule = " ".join(_text(r, f"{where}.rules[{j}]", 200).split())
         unknown = sorted(_rule_names(rule, f"{where}.rules[{j}]") - columns)
         if unknown:
@@ -253,9 +258,11 @@ def validate(raw: Any) -> dict[str, Any]:
     if sum(len(tables[t]["columns"]) for m in marts for t in m["from"]) > MAX_MART_COLUMNS:
         raise GoldError(f"the marts hold more than {MAX_MART_COLUMNS} columns together")
     out = {"kind": "gold-contract", "version": 1, "use_cases": use_cases, "dimensions": dims, "facts": facts, "marts": marts}
-    if len(dump(out).encode()) > MAX_BYTES:  # what is saved, which can be longer than what was sent
+    # What is saved holds the defaults too, so it can be more than what was sent. The same limits
+    # apply to it, or a contract could be saved and never read again.
+    if len(dump(out).encode()) > MAX_BYTES:
         raise GoldError(TOO_LARGE)
-    return out
+    return _bounded(out)
 
 
 def load(text: str) -> Any:
@@ -266,8 +273,7 @@ def load(text: str) -> Any:
         return _bounded(yaml.load(text, _Loader))  # noqa: S506  a SafeLoader that takes no aliases
     except GoldError:
         raise
-    # PyYAML lets ValueError out for a date or number that cannot be, TypeError for a key it cannot hash.
-    except (yaml.YAMLError, ValueError, TypeError, RecursionError) as e:
+    except Exception as e:  # noqa: BLE001  PyYAML lets out whatever its converters hit: KeyError, OverflowError and more
         raise GoldError("gold.yaml is not valid YAML") from e
 
 

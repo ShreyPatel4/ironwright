@@ -229,9 +229,18 @@ ALIASES = "a: &a [x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nk
 
 @pytest.mark.parametrize("text", [
     ALIASES, "[" * 5000, "kind: 2026-13-45", "version: " + "9" * 5000, "? [a]\n: b", "? {a: b}\n: c",
-    "a: [" * 14 + "]" * 14, _use_case(id=["x"] * 500), _use_case(id="x" * 100_000)],
-    ids=["aliases", "nesting", "date", "digits", "list key", "map key", "depth", "list id", "long id"])
-def test_hostile_yaml_is_a_short_422(world, text):
+    "a: [" * 14 + "]" * 14, _use_case(id=["x"] * 500), _use_case(id="x" * 100_000),
+    "kind: 1" + ":1" * 400 + ".5", 'kind: "\\UFFFFFFFF"', "kind: !!bool maybe", "kind: !!int ''", "kind: !!timestamp nope",
+    "marts: !!binary /w==", 'marts: !!pairs [{"\\uD800": 1}]', "marts: 0x" + "f" * 6000, "marts: !!set {a, b}"],
+    ids=["aliases", "nesting", "date", "digits", "list key", "map key", "depth", "list id", "long id",
+         "sexagesimal", "code point", "bool", "int", "timestamp", "bytes", "pairs", "hex", "set"])
+@pytest.mark.parametrize("route", ["put", "draft"])
+def test_hostile_yaml_is_a_short_422(world, text, route, monkeypatch):
+    if route == "draft":  # the same text as a model's reply: a person gets a skeleton to fill in
+        _with_model(monkeypatch, Model(text))
+        r = world["c"].post(f"/workspaces/{SLUG}/gold/draft", headers=bearer(world["a"]), json={"use_cases": ["x"]})
+        assert r.status_code == 200 and r.json()["valid"] is False
+        return
     r = _put(world, yaml=text)
     assert r.status_code == 422 and len(r.text) < 400, r.text[:400]
 
@@ -261,6 +270,24 @@ def test_a_contract_has_a_size_the_planner_can_answer(world):
     assert _put(world, contract=contract(5, 200, 2)).status_code == 200
     plan = world["c"].get(f"/workspaces/{SLUG}/bridge/plan", headers=bearer(world["a"]))
     assert plan.status_code == 200 and len(plan.content) < 3_000_000, len(plan.content)
+
+
+def test_what_put_accepts_get_can_read(world):
+    """Defaults are added on the way in. 200 facts and 200 marts passed the limit as sent and
+    were over it as saved, so the contract could be written and never read."""
+    facts = [{"name": f"f{i}", "columns": [{"name": f"c{j}", "type": "int"} for j in range(5)]} for i in range(200)]
+    for n in (26, 10):
+        r = _put(world, contract={
+            "kind": "gold-contract", "version": 1, "facts": facts,
+            "use_cases": [{"id": f"u{i}", "question": "q"} for i in range(200)],
+            "marts": [{"name": f"m{i}", "from": [f"f{i}"], "rules": ["c0 > 1"] * n} for i in range(200)]})
+        got = world["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(world["a"]))
+        assert got.status_code == 200
+        assert (got.json()["contract"] is not None) == (r.status_code == 200), r.text[:200]
+    assert r.status_code == 200
+    many = {"kind": "gold-contract", "version": 1, "facts": facts[:1],
+            "marts": [{"name": "m", "from": ["f0"], "rules": ["c0 > 1"] * 51}]}
+    assert "more than 50 rules" in _put(world, contract=many).json()["detail"]
 
 
 def test_a_model_reply_that_is_a_bomb_becomes_a_skeleton(world, monkeypatch):
