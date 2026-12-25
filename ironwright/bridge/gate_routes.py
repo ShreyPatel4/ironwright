@@ -95,15 +95,17 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
         raise HTTPException(422, NOT_HERE)
     try:
         pack = wt.load_workspace(c.org_id, name)
+        raw = wt._spec_of(d)  # before the kept draft, so a new source always comes with its author
         saved = sd.read_saved(c.org_id, name)
         if saved is None:
             raise HTTPException(422, "this workspace has no silver draft yet: queue a silver_draft job first")
-        spec = wt._normalize(c.org_id, wt._spec_of(d), wt._read_models(d))
+        spec = wt._normalize(c.org_id, raw, wt._read_models(d))
         agent = supervisor.SilverBuilder(saved["draft"], spec, saved["declined"], saved["renames"])
         bronze = {s["name"]: read_upload(s) for s in spec["sources"]}
     except (sd.DraftError, IngestError, wt.WorkspaceError) as e:
         raise HTTPException(422, str(e)) from e
 
+    made_from = sd.fingerprint(raw, saved)
     # The Map step can rename a column. Its tag goes with it.
     pii = evaluate.pii_tags(bronze)
     for source, renames in (saved["renames"] or {}).items():
@@ -118,17 +120,20 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
 
     return supervisor.Supervisor(store, agent, bronze, policy=pack.policies, writer=_writer(d),
                                  live_models=live, sample_rows=sample_rows, pii=pii,
-                                 source={"kind": "silver_draft", "workspace": name, "choices": saved.get("rev", 0)},
-                                 chosen_by=_chose_since(saved, run))
+                                 source={"kind": "silver_draft", "workspace": name, "choices": saved.get("rev", 0), "inputs": made_from},
+                                 chosen_by=_chose_since(saved, made_from, run))
 
 
-def _chose_since(saved: dict[str, Any], run: dict[str, Any] | None) -> list[str]:
-    """Who changed the choices after this run was asked for. The requester answers for the
-    choices as they stood then. A later change is somebody else's work, and they may not approve it."""
-    if run is None:
+def _chose_since(saved: dict[str, Any], made_from: str, run: dict[str, Any] | None) -> list[str]:
+    """Who changed what a draft is made from after this run was asked for. The requester answers
+    for things as they stood then. A later change is somebody else's work, and they may not
+    approve it. If something changed and nobody's name is on it, nobody may."""
+    asked = (run or {}).get("source") or {}
+    if run is None or asked.get("inputs") == made_from:
         return []
-    asked = (run.get("source") or {}).get("choices", 0)
-    return [who for who, rev in (saved.get("chose") or {}).items() if rev > asked]
+    since = asked.get("choices")
+    who = [] if since is None else [w for w, rev in (saved.get("chose") or {}).items() if rev > since]
+    return who or [gate.UNKNOWN]
 
 
 @router.get("/workspaces/{name}/bridge/board")
@@ -145,6 +150,8 @@ def post_permit(name: str, body: PermitBody, c: CtxDep) -> dict[str, Any]:
         return permits.change(c.org_id, name, body.layer, body.allow, c.principal)
     except (gate.GateError, wt.WorkspaceError) as e:
         raise HTTPException(422, str(e)) from e
+    except FileNotFoundError as e:
+        raise HTTPException(422, permits.NO_WORKSPACE_READ) from e
 
 
 @router.get("/workspaces/{name}/bridge/audit")
@@ -156,7 +163,7 @@ def get_audit(name: str, c: CtxDep, limit: Annotated[int, Query(ge=1, le=500)] =
         return {"intact": True, "total": 0, "rows": []}
     keep = ("seq", "ts", "actor", "kind", "status", "layer", "run_id", "card_id", "approved_by", "reason", "hash")
     with store.locked():
-        rows, intact = store.audit_rows(), store.verify_audit_chain()
+        rows, intact = store.audit_report()
     listed = [{k: r.get(k) for k in keep} for r in reversed(rows) if r.get("kind") != "step"]
     return {"intact": intact, "total": len(rows), "rows": listed[:limit]}
 
@@ -207,7 +214,7 @@ def _permit(c: Ctx, name: str, run: dict[str, Any]) -> dict[str, Any] | None:
     """What the policy says about this very change. None when a file cannot be read."""
     try:
         decision = gate.permit(run, wt.load_workspace(c.org_id, name).policies)
-    except wt.WorkspaceError:
+    except (wt.WorkspaceError, FileNotFoundError):
         return None
     return {"allowed": decision.allowed, "reason": decision.reason}
 

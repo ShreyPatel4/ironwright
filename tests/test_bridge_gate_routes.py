@@ -252,7 +252,7 @@ def test_whoever_changed_the_choices_cannot_approve_what_was_drafted_from_them(c
     card = _card(client, owner, again)
     assert card["chosen_by"] == [f"user:{bo['user_id']}"]
     refused = decide(client, bo, card)
-    assert refused.status_code == 422 and "changed the choices" in refused.json()["detail"]
+    assert refused.status_code == 422 and "you changed the choices" in refused.json()["detail"]
     assert digest(d / "models") == live
     assert decide(client, cy, card).json()["run"]["state"] == "observed"
 
@@ -279,6 +279,165 @@ def test_saving_the_same_choices_again_makes_nobody_an_author(client):
     again = decide(client, bo, first, "reject", reason="once more").json()["run"]
     card = _card(client, owner, again)
     assert card["chosen_by"] == [] and decide(client, bo, card).json()["run"]["state"] == "observed"
+
+
+def _by_spec(c, who, d):
+    cols = next(s for s in yaml.safe_load((d / "workspace.yaml").read_text())["sources"] if s["name"] == "claims")["columns"]
+    r = c.post(f"/workspaces/{SLUG}/sources/claims/spec", headers=bearer(who),
+               json={"columns": [x for x in cols if x["name"] != "status"]})
+    assert r.status_code == 200, r.text
+
+
+def _by_redraft(c, who, d):
+    head = (UPLOADS / "claims.csv").read_text(encoding="utf-8-sig").splitlines()[0]
+    body = "\n".join([head, *(f"C-{i},P-100,{i},2026-01-0{i % 9 + 1},open," for i in range(1, 40))]) + "\n"
+    up = c.post("/uploads", headers=bearer(who), files=[("files", ("claims.csv", body.encode(), "text/csv"))]).json()
+    r = c.post(f"/workspaces/{SLUG}/sources/claims/versions", headers=bearer(who), json={"upload": f"{up['id']}/claims.csv"})
+    assert r.status_code == 201, r.text
+    job = c.post("/jobs", headers=bearer(who), json={"workspace": SLUG, "kind": "silver_draft"})
+    Worker(JobStore()).run_once(job.json()["id"])
+
+
+@pytest.mark.parametrize("how", [_by_spec, _by_redraft])
+def test_changing_a_source_makes_you_an_author_too(client, how):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo, cy = join_as(client, owner, "bo", "admin"), join_as(client, owner, "cy", "admin")
+    d = workspace(client, owner)
+    first = _card(client, owner, start_run(client, owner))
+    how(client, bo, d)
+    card = _card(client, owner, decide(client, bo, first, "reject", reason="again").json()["run"])
+    assert card["chosen_by"] == [f"user:{bo['user_id']}"] and card["content_hash"] != first["content_hash"]
+    assert decide(client, bo, card).status_code == 422
+    if card["kind"] == "promotion":
+        assert decide(client, cy, card).json()["run"]["state"] == "observed"
+
+
+def test_a_change_with_no_name_on_it_can_be_approved_by_nobody(client):
+    """A file edited by hand, or a run from before the fingerprint."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    first = _card(client, owner, start_run(client, owner))
+    run = next((d / "bridge" / "runs").glob("run-*.json"))
+    old = json.loads(run.read_text())
+    del old["source"]["inputs"], old["source"]["choices"]
+    run.write_text(json.dumps(old))
+    card = _card(client, owner, decide(client, bo, first, "reject", reason="again").json()["run"])
+    assert card["chosen_by"] == ["unknown"]
+    refused = decide(client, bo, card)
+    assert refused.status_code == 422 and "Start a new run" in refused.json()["detail"]
+    assert decide(client, bo, _card(client, owner, start_run(client, owner))).json()["run"]["state"] == "observed"
+
+
+def test_a_choice_made_while_a_redraft_runs_is_kept(client, monkeypatch):
+    from ironwright.ingest import silver_draft as sd
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    workspace(client, owner)
+    real, done = sd.draft, []
+
+    def slow(*a, **k):
+        out = real(*a, **k)
+        if not done:
+            done.append(_rewrite(client, bo, policies={"holder": "policy_holder"}).status_code)
+        return out
+    with monkeypatch.context() as m:
+        m.setattr(sd, "draft", slow)
+        sd.redraft(owner["org_id"], SLUG, lambda *_: None, by=f"user:{owner['user_id']}")
+    saved = sd.read_saved(owner["org_id"], SLUG)
+    assert done == [200] and saved["renames"] == {"policies": {"holder": "policy_holder"}}
+    assert f"user:{bo['user_id']}" in saved["chose"]
+
+
+def test_the_board_opens_on_broken_workspace_files(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    for text in ("rules: [{effect: permit, action: 3}]", "rules: [{effect: permit, action: [a]}]", "rules: ["):
+        (d / "policies.yaml").write_text(text)
+        assert _said(client, owner)["allowed"] is False, text
+        assert _card(client, owner, card)["permit"] is None
+        assert _permit(client, owner, True).status_code == 422
+    (d / "workspace.yaml").unlink()
+    assert _said(client, owner)["allowed"] is False
+    assert _permit(client, owner, True).status_code == 422
+
+
+def test_a_damaged_audit_log_says_so(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner)
+    start_run(client, owner)
+    path = d / "bridge" / "audit.jsonl"
+    good = path.read_bytes()
+    lines = good.split(b"\n")
+
+    def read():
+        return client.get(f"{base()}/audit", headers=bearer(owner)).json()
+    assert read()["intact"] is True
+    for bad in (b"{oops", b"[1]", b"\xff\xfe"):
+        path.write_bytes(b"\n".join([lines[0], bad, *lines[2:]]))
+        assert read()["intact"] is False and read()["total"] == 1, bad
+    path.write_bytes(good.replace(b"drafted", b"DRAFTED", 1))
+    assert read()["intact"] is False
+    path.unlink()
+    assert read()["intact"] is False
+
+
+@pytest.mark.parametrize("effect,general", [("permit", False), ("forbid", True)])
+def test_a_rule_with_a_condition_is_answered_on_the_card(client, effect, general):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner, permit=False)
+    rules = [{"id": "narrow", "effect": effect, "principal": "agent:silver-builder",
+              "action": "action:bridge.promote.silver", "when": "'claims' in tables"}]
+    (d / "policies.yaml").write_text(yaml.safe_dump({"rules": rules + (PERMIT["rules"] if general else [])}))
+    was = (d / "policies.yaml").read_text()
+    assert _said(client, owner)["per_change"] == ["narrow"]
+    assert _card(client, owner, start_run(client, owner))["permit"]["allowed"] is (effect == "permit")
+    if not general:
+        assert _permit(client, owner, True).status_code == 422
+    assert (d / "policies.yaml").read_text() == was
+
+
+def test_a_permit_that_cannot_be_saved_is_not_given(client, monkeypatch):
+    from ironwright.bridge import permits
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner, permit=False)
+    with monkeypatch.context() as m:
+        m.setattr(permits, "_write", lambda *a: (_ for _ in ()).throw(OSError(28, "full")))
+        assert _permit(client, owner, True).status_code == 422
+    rows = client.get(f"{base()}/audit", headers=bearer(owner)).json()["rows"]
+    assert [r["status"] for r in rows] == ["failed", "given"] and not (d / "policies.yaml").exists()
+    with monkeypatch.context() as m:
+        m.setattr(wt, "MAX_YAML_BYTES", 40)
+        with pytest.raises(permits.GateError, match="too large"):
+            m.setattr(wt, "load_workspace", lambda *a: type("P", (), {"policies": {}}))
+            permits.change(owner["org_id"], SLUG, "silver", True, "user:x")
+
+
+def test_taking_the_permit_back_waits_for_a_decision_in_progress(client, monkeypatch):
+    import threading
+
+    from ironwright.bridge import gate, permits
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    workspace(client, owner, permit=False)
+    _permit(client, owner, True)
+    card = _card(client, owner, start_run(client, owner))
+    real, waited = gate.decide, []
+    back = threading.Thread(target=permits.change, args=(owner["org_id"], SLUG, "silver", False, "user:x"))
+
+    def slow(*a, **k):
+        back.start()
+        back.join(0.5)
+        waited.append(back.is_alive())
+        return real(*a, **k)
+    monkeypatch.setattr(gate, "decide", slow)
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+    back.join(10)
+    assert waited == [True] and _said(client, owner)["allowed"] is False
 
 
 def test_a_card_from_before_this_field_still_matches_its_hash():

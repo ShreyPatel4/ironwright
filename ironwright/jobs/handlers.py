@@ -197,7 +197,7 @@ def silver_draft(ctx: JobCtx, workspace: str, params: dict[str, Any], log: Calla
     if not pack.is_tenant:
         raise JobError(f"{workspace} is a demo pack and ships its own models")
     ctx.check_cancel()
-    return drafter.redraft(ctx.org_id, workspace, log)
+    return drafter.redraft(ctx.org_id, workspace, log, by=ctx.principal)
 
 
 @job("ontology_propose")

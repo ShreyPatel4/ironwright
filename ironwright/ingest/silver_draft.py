@@ -25,6 +25,7 @@ becomes a literal. A draft holds no cell value either: reasons carry counts and 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable
@@ -492,19 +493,45 @@ def _saved_path(org_id: str, slug: str) -> Path:
 
 def save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str], renames: dict[str, dict[str, str]],
          by: str = "") -> dict[str, Any]:
-    """`rev` counts changes to the choices and `chose` has each person's last one. The gate
-    asks them who shaped a draft after its run began."""
-    path = _saved_path(org_id, slug)
+    with _saving(org_id, slug):
+        return _save(org_id, slug, made, declined, renames, by)
+
+
+def _saving(org_id: str, slug: str):
+    return wt._flock(_saved_path(org_id, slug).parent / ".silver_draft.lock")
+
+
+def _save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str],
+          renames: dict[str, dict[str, str]], by: str) -> dict[str, Any]:
+    """`rev` counts changes to what a draft is made from, and `chose` has each person's last
+    one. The gate asks them who shaped a draft after its run began."""
     record = {"draft": made, "declined": sorted(set(declined)), "renames": renames}
-    with wt._flock(path.parent / ".silver_draft.lock"):
-        was = read_saved(org_id, slug) or {}
-        rev, chose = was.get("rev", 0), dict(was.get("chose") or {})
-        if by and was and any(was.get(k) != record[k] for k in ("declined", "renames")):
-            rev += 1
-            chose[by] = rev
-        record.update(rev=rev, chose=chose)
-        wt._replace(path, json.dumps(record, indent=1, sort_keys=True))
+    was = read_saved(org_id, slug) or {}
+    rev, chose = was.get("rev", 0), dict(was.get("chose") or {})
+    if by and was and any(was.get(k) != record[k] for k in record):
+        rev += 1
+        chose[by] = rev
+    record.update(rev=rev, chose=chose)
+    wt._replace(_saved_path(org_id, slug), json.dumps(record, indent=1, sort_keys=True))
     return record
+
+
+def touch(org_id: str, slug: str, by: str) -> None:
+    """Someone is about to change a source, which a silver draft is also made from. Call it
+    before the change: a reader that sees the new source then sees the name as well."""
+    if read_saved(org_id, slug) is None:
+        return
+    with _saving(org_id, slug):
+        saved = read_saved(org_id, slug)
+        saved["rev"] = saved.get("rev", 0) + 1
+        saved["chose"] = {**(saved.get("chose") or {}), by: saved["rev"]}
+        wt._replace(_saved_path(org_id, slug), json.dumps(saved, indent=1, sort_keys=True))
+
+
+def fingerprint(spec: dict[str, Any], saved: dict[str, Any]) -> str:
+    """Everything a silver model is made from: the sources, the kept draft and the choices."""
+    body = [spec.get("sources"), saved["draft"], saved["declined"], saved["renames"]]
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def read_saved(org_id: str, slug: str) -> dict[str, Any] | None:
@@ -548,13 +575,12 @@ def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str
     return {**save(org_id, slug, saved["draft"], declined, renames, by), "models": files, "gated": gated}
 
 
-def redraft(org_id: str, slug: str, log: Callable[[str], Any]) -> dict[str, int]:
+def redraft(org_id: str, slug: str, log: Callable[[str], Any], by: str = "") -> dict[str, int]:
     """The job behind regenerate. It reads the latest upload of each source and keeps a new
     draft, with the human's earlier choices where they still mean something. It changes no
     model, so starting it, which a member may do, changes nothing a run executes."""
     d = wt._existing(org_id, slug)
     spec = wt._normalize(org_id, wt._spec_of(d), wt._read_models(d))
-    saved = read_saved(org_id, slug) or {"declined": [], "renames": {}}
     sources = []
     for i, src in enumerate(spec["sources"], 1):
         name = src["upload"].rsplit("/", 1)[-1]
@@ -563,7 +589,8 @@ def redraft(org_id: str, slug: str, log: Callable[[str], Any]) -> dict[str, int]
         if "file" in sources[-1]:
             sources[-1]["file"] = f"{i:02d}_{src['name']}.sql"
     made = {"sources": sources}
-    keep = set(saved["declined"]) & known_ids(made)
-    save(org_id, slug, made, keep, saved["renames"])
+    with _saving(org_id, slug):  # read here, or a choice made while this drafted would be lost
+        saved = read_saved(org_id, slug) or {"declined": [], "renames": {}}
+        _save(org_id, slug, made, set(saved["declined"]) & known_ids(made), saved["renames"], by)
     log(f"[{slug}] drafted silver for {len(_draftable(made))} of {len(sources)} sources")
     return {"sources": len(sources), "drafted": len(_draftable(made))}

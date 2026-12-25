@@ -50,7 +50,7 @@ export default function Audit({ ws }) {
         </tbody>
       </table></div>
 
-      {gate && gate.total > 0 && (
+      {gate && (gate.total > 0 || !gate.intact) && (
         <>
           <h3>Pipeline changes</h3>
           <div className="row">
