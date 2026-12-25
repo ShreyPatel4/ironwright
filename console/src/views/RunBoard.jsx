@@ -30,6 +30,41 @@ function Samples({ title, tables }) {
   ));
 }
 
+// Who may do what is the workspace's own policy. This gives or takes back one exact rule,
+// and shows it first. A rule somebody wrote by hand is shown and never changed.
+function Permit({ ws, permit, onChanged }) {
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  async function set(allow) {
+    setErr(null); setBusy(true);
+    try { await api.bridgePermit(ws.name, permit.layer, allow); onChanged(); }
+    catch (e) { setErr(e); } finally { setBusy(false); }
+  }
+
+  return (
+    <section aria-label={`permit for ${permit.layer}`}>
+      <h3>May the agent put an approved {permit.layer} change live?</h3>
+      <div className="row">
+        <span className={`badge ${permit.allowed ? "ok" : "hold"}`}>{permit.allowed ? "permitted" : "not permitted"}</span>
+        <span className="note">{permit.reason}</span>
+        {!ws.read_only && !permit.allowed && !permit.forbidden && (
+          <button className="btn" disabled={busy} onClick={() => set(true)}>Permit it</button>)}
+        {!ws.read_only && permit.given && (
+          <button className="btn ghost" disabled={busy} onClick={() => set(false)}>Take the permit back</button>)}
+      </div>
+      <p className="note">
+        {permit.allowed ? "Each change still needs a second admin to approve its card."
+          : permit.forbidden ? "I cannot permit it from here."
+            : "Until then nobody can approve a change. Each one still needs a second admin after that."}
+        {!permit.forbidden && <> The rule: <span className="mono">
+          {permit.rule.effect} {permit.rule.principal} {permit.rule.action}</span>.</>}
+      </p>
+      <Err e={err} />
+    </section>
+  );
+}
+
 function Card({ ws, card, onDecided }) {
   const [reason, setReason] = useState("");
   const [err, setErr] = useState(null);
@@ -53,6 +88,9 @@ function Card({ ws, card, onDecided }) {
         hash <span className="mono">{card.content_hash.slice(0, 12)}</span>
       </p>
       {card.note && <p className="note">{card.note}</p>}
+      {(card.chosen_by ?? []).length > 0 && (
+        <p className="note">The choices behind this draft changed after it was asked for, by{" "}
+          <span className="mono">{card.chosen_by.join(", ")}</span>. They cannot approve it.</p>)}
 
       <h3>Scores</h3>
       <div className="scroll"><table>
@@ -105,9 +143,12 @@ function Card({ ws, card, onDecided }) {
           <input id="reject-reason" onChange={(e) => setReason(e.target.value)}
                  placeholder="what the agent should change" style={{ minWidth: 260 }}
                  type="text" value={reason} />
-          {!decided && <button className="btn" disabled={!card.passed} onClick={() => decide("approve")}>Approve</button>}
+          {!decided && <button className="btn" disabled={!card.passed || card.permit?.allowed === false}
+            onClick={() => decide("approve")}>Approve</button>}
           <button className="btn danger" disabled={!reason.trim()} onClick={() => decide("reject")}>Reject</button>
           {!card.passed && <span className="note">A stuck change cannot be approved. Reject it with a reason.</span>}
+          {card.passed && card.permit?.allowed === false && (
+            <span className="note">The policy does not permit this promotion yet: {card.permit.reason}.</span>)}
         </div>
       )}
     </section>
@@ -139,6 +180,11 @@ export default function RunBoard({ ws }) {
       load();
       if (out.card_id) open(out.card_id);
     } catch (e) { setErr(e); } finally { setBusy(false); }
+  }
+
+  function permitChanged() {
+    load();
+    if (card) open(card.card_id);  // the card says whether it can be approved
   }
 
   function decided(out) {
@@ -188,6 +234,8 @@ export default function RunBoard({ ws }) {
               </tbody>
             </table></div>
           )}
+
+          {(board.permits ?? []).map((p) => <Permit key={p.layer} onChanged={permitChanged} permit={p} ws={ws} />)}
 
           <h3>Waiting on a human</h3>
           {board.queue.length === 0 ? <p className="note">Queue empty. Nothing is waiting.</p> : (

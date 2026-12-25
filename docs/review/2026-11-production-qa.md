@@ -132,7 +132,7 @@ I ran the walk on main plus #47, #48, #59, the fix for #56, #49 and #50, none of
 | QA-16 | **Still open.** Not touched |
 | #22, #26 | Re-tested on main `648c5f5`: the real wizard in a browser goes from sign up to a cited answer, on clean files and on files with duplicate rows. 9 passed. Both can be closed |
 
-New on this build: the Gold screen and the Run board. A review of the two found approved changes that could never ship and shipped changes that did not stay. They are fixed with tests, and the build log has the story. Open on the Run board: no screen writes the permit a promotion needs, so a customer must add it to `policies.yaml`, and until then an approval is refused with that reason.
+New on this build: the Gold screen and the Run board. A review of the two found approved changes that could never ship and shipped changes that did not stay. They are fixed with tests, and the build log has the story. Open on the Run board: no screen writes the permit a promotion needs, so a customer must add it to `policies.yaml`, and until then an approval is refused with that reason. (Closed the same day, after this walk: an admin gives it on the board. See the build log.)
 
 **Verdict: every P0 and P1 of this report is closed in the code except the site's half of QA-04. Still not ready to launch until that is done and these series are on main with CI green.**
 

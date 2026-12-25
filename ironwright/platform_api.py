@@ -174,6 +174,7 @@ WRITE_ROLES = {
     "/workspaces/{name}/approvals/{seq}/decide": "admin",
     # A run reads a sample of the tenant's rows; a decision promotes a change.
     "/workspaces/{name}/bridge/runs": "admin",
+    "/workspaces/{name}/bridge/permits": "admin",  # as an accepted action's permit is
     "/workspaces/{name}/bridge/cards/{card_id}/decide": "admin",
     "/workspaces/{name}/escalations/{esc_id}/decide": "admin",
     "/workspaces/{name}/orgpolicy/apply": "admin",

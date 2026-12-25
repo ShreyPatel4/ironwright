@@ -159,7 +159,7 @@ def get_silver_draft(name: str, c: CtxDep) -> dict[str, Any]:
 def regenerate_silver(name: str, body: SilverChoice, c: CtxDep) -> dict[str, Any]:
     """The kept draft with these choices becomes models/silver. The next run builds it."""
     try:
-        return silver_draft.apply_choices(c.org_id, name, body.declined, body.renames)
+        return silver_draft.apply_choices(c.org_id, name, body.declined, body.renames, c.principal)
     except FileNotFoundError as e:
         raise HTTPException(404, NOT_TENANT) from e
     except (wt.WorkspaceError, silver_draft.DraftError) as e:

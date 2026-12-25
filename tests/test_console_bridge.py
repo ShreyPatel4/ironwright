@@ -2,8 +2,7 @@
 
 Real here: the built console, sessions with the door closed, the gate, the job queue and a
 worker on its own thread. Set up through the routes: the upload, the profile job and the
-workspace. The one direct write is the workspace's policies.yaml, the customer's own permit
-for the silver builder, which no screen owns yet.
+workspace. Nothing is written to a workspace by hand: the permit is given on the board.
 """
 from __future__ import annotations
 
@@ -12,7 +11,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-import yaml
 from test_console_ask import (  # noqa: F401
     browser,
     console_dist,
@@ -27,9 +25,6 @@ from ironwright import workspaces_tenant as wt
 UPLOADS = Path(__file__).parent / "fixtures" / "tenant_ws" / "uploads" / "fixture"
 PASSWORD = "correct-horse-9"
 SLUG = "acme-claims"
-PERMIT = {"default": "deny", "rules": [
-    {"id": "silver-builder-promotes", "effect": "permit", "principal": "agent:silver-builder",
-     "action": "action:bridge.promote.silver"}]}
 
 
 @pytest.fixture()
@@ -66,8 +61,13 @@ def workspace(base: str, owner: dict) -> str:
         "from_upload": upload, "slug": SLUG, "spec": proposal["workspace"],
         "silver": {"declined": [], "renames": {}}})
     assert r.status_code == 201, r.text
-    (wt._existing(owner["org_id"], SLUG) / "policies.yaml").write_text(yaml.safe_dump(PERMIT))
     return proposal["workspace"]["title"]
+
+
+def permit(base: str, who: dict) -> None:
+    r = httpx.post(f"{base}/workspaces/{SLUG}/bridge/permits", headers=h(who), timeout=30,
+                   json={"layer": "silver", "allow": True})
+    assert r.status_code == 200 and r.json()["allowed"], r.text
 
 
 def open_board(page, title: str) -> None:
@@ -95,7 +95,18 @@ def test_a_change_waits_on_the_card_and_a_second_admin_promotes_it(browser, host
     board = page.get_by_role("table", name="run board")
     assert "1 retries" in board.inner_text() and "1 escalations" in board.inner_text()
 
-    card.get_by_role("button", name="Approve").click()
+    # No permit yet, so nobody can approve. The screen says why, and gives it.
+    approve = card.get_by_role("button", name="Approve")
+    assert approve.is_disabled() and "does not permit this promotion yet" in card.inner_text()
+    ask = page.get_by_role("region", name="permit for silver")
+    assert "not permitted" in ask.inner_text()
+    assert "permit agent:silver-builder action:bridge.promote.silver" in ask.inner_text()
+    ask.get_by_role("button", name="Permit it").click()
+    ask.get_by_role("button", name="Take the permit back").wait_for()
+    page.wait_for_function("() => ![...document.querySelectorAll('button')].find((b) => b.textContent === 'Approve').disabled")
+
+    approve.click()
+    page.locator(".err").last.wait_for()
     assert "requester cannot approve" in page.locator(".err").last.inner_text()
     assert {p.name: p.read_text() for p in models.glob("*.sql")} == before
     page.context.close()
@@ -108,6 +119,24 @@ def test_a_change_waits_on_the_card_and_a_second_admin_promotes_it(browser, host
     page.get_by_text("Queue empty. Nothing is waiting.").wait_for()  # the board loads again after the decision
     policies = next(models.glob("*policies.sql")).read_text()
     assert "sha256" in policies
+
+    view(page, "Audit")
+    log = page.get_by_role("table", name="pipeline changes")
+    log.wait_for()
+    assert "given" in log.inner_text() and "promoted" in log.inner_text()
+    page.context.close()
+
+
+def test_the_permit_can_be_taken_back_on_screen(browser, hosted):  # noqa: F811
+    owner = signup(hosted, "ann")
+    title = workspace(hosted, owner)
+    permit(hosted, owner)
+    page = open_console(browser, hosted, owner)
+    open_board(page, title)
+    ask = page.get_by_role("region", name="permit for silver")
+    ask.get_by_role("button", name="Take the permit back").click()
+    ask.get_by_role("button", name="Permit it").wait_for()
+    assert not (wt._existing(owner["org_id"], SLUG) / "policies.yaml").read_text().count("bridge-promote")
     page.context.close()
 
 
@@ -117,6 +146,7 @@ def test_an_approval_that_did_not_finish_can_be_tried_again_on_screen(browser, h
     owner = signup(hosted, "ann")
     admin = admin_of(hosted, owner)
     title = workspace(hosted, owner)
+    permit(hosted, owner)
     r = httpx.post(f"{hosted}/workspaces/{SLUG}/bridge/runs", headers=h(owner), json={}, timeout=60)
     assert r.status_code == 201, r.text
     page = open_console(browser, hosted, admin)
@@ -128,7 +158,7 @@ def test_an_approval_that_did_not_finish_can_be_tried_again_on_screen(browser, h
         card.get_by_role("button", name="Approve").click()
         page.get_by_text("the promotion did not finish").wait_for()
     row = page.get_by_role("table", name="queue")
-    assert "approved, not finished" in row.inner_text()
+    row.get_by_text("approved, not finished").wait_for()  # the board loads again after the decision
     row.get_by_role("button", name="Open card").click()
     card.get_by_role("button", name="Try again").wait_for()
     assert card.get_by_role("button", name="Approve").count() == 0

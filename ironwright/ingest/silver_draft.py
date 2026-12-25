@@ -490,9 +490,20 @@ def _saved_path(org_id: str, slug: str) -> Path:
     return wt._existing(org_id, slug) / DRAFT_FILE
 
 
-def save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str], renames: dict[str, dict[str, str]]) -> dict[str, Any]:
+def save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str], renames: dict[str, dict[str, str]],
+         by: str = "") -> dict[str, Any]:
+    """`rev` counts changes to the choices and `chose` has each person's last one. The gate
+    asks them who shaped a draft after its run began."""
+    path = _saved_path(org_id, slug)
     record = {"draft": made, "declined": sorted(set(declined)), "renames": renames}
-    wt._replace(_saved_path(org_id, slug), json.dumps(record, indent=1, sort_keys=True))
+    with wt._flock(path.parent / ".silver_draft.lock"):
+        was = read_saved(org_id, slug) or {}
+        rev, chose = was.get("rev", 0), dict(was.get("chose") or {})
+        if by and was and any(was.get(k) != record[k] for k in ("declined", "renames")):
+            rev += 1
+            chose[by] = rev
+        record.update(rev=rev, chose=chose)
+        wt._replace(path, json.dumps(record, indent=1, sort_keys=True))
     return record
 
 
@@ -517,7 +528,8 @@ def _write_models(d: Path, files: dict[str, str]) -> None:
         wt._replace(folder / name, sql)
 
 
-def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str, dict[str, str]]) -> dict[str, Any]:
+def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str, dict[str, str]],
+                  by: str = "") -> dict[str, Any]:
     """Regenerate: the kept draft with these choices becomes models/silver. Reads no rows.
 
     Once a person approved the live silver models at the gate, this keeps the choices and
@@ -533,7 +545,7 @@ def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str
         gated = has_promoted(d, "silver")
         if not gated:
             _write_models(d, files)
-    return {**save(org_id, slug, saved["draft"], declined, renames), "models": files, "gated": gated}
+    return {**save(org_id, slug, saved["draft"], declined, renames, by), "models": files, "gated": gated}
 
 
 def redraft(org_id: str, slug: str, log: Callable[[str], Any]) -> dict[str, int]:

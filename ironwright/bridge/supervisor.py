@@ -65,12 +65,14 @@ class Supervisor:
                  sample_rows: int = gate.SAMPLE_ROWS, compliance_policy: dict[str, Any] | None = None,
                  coverage: Callable[[Change, gate.Staged], float] | None = None,
                  pii: dict[str, str] | None = None, source: dict[str, Any] | None = None,
-                 upstream: Callable[[], dict[str, dict[str, str]]] | None = None):
+                 upstream: Callable[[], dict[str, dict[str, str]]] | None = None,
+                 chosen_by: list[str] | None = None):
         self.store, self.agent, self.bronze, self.policy = store, agent, bronze, policy
         self.writer, self.live_dir = writer, live_dir
         self.sample_rows, self.compliance_policy, self.coverage = sample_rows, compliance_policy, coverage
         self.pii = pii if pii is not None else ev.pii_tags(bronze)
         self.source = source or {}
+        self.chosen_by = sorted(chosen_by or [])
         self._live_models = live_models
         self._upstream = upstream
         self._staged: dict[str, gate.Staged] = {}
@@ -125,6 +127,7 @@ class Supervisor:
         change = self.agent.draft(attempt, feedback)
         # The sub-agent cannot pick who it is or who asked.
         change.agent, change.requested_by = self.agent.name, requested_by
+        change.chosen_by = self.chosen_by
         return change
 
     # -------------------------------------------------------- the graph

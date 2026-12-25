@@ -129,6 +129,8 @@ class Change:
     agent: str = ""
     requested_by: str = ""
     note: str = ""
+    # Who changed the choices behind this draft after the requester asked for it.
+    chosen_by: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -138,8 +140,9 @@ class Change:
         return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
 
     def content_hash(self) -> str:
-        """What an approval signs. The note is narration, so it is left out."""
-        body = {k: v for k, v in self.to_dict().items() if k != "note"}
+        """What an approval signs. The note is narration, so it is left out.
+        So is an empty chosen_by, or a card from before that field would no longer match."""
+        body = {k: v for k, v in self.to_dict().items() if k != "note" and (k != "chosen_by" or v)}
         return hashlib.sha256(_j(body).encode()).hexdigest()
 
     def tables(self) -> list[str]:
@@ -588,6 +591,7 @@ def _package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[
         card = {
             "card_id": card_id, "run_id": run_id, "kind": "promotion" if passed else "stuck",
             "layer": run["layer"], "agent": run["agent"], "requested_by": run["requested_by"],
+            "chosen_by": change.get("chosen_by") or [],
             "content_hash": run["content_hash"], "tables": run["tables"],
             "diff": _diff(live_models, change["models"]),
             "base": _base(live_models, change["models"]),
@@ -623,6 +627,9 @@ def _check_decider(by: str, role: str, card: dict[str, Any], approving: bool) ->
         raise GateError("an agent cannot sign a decision")
     if approving and by == card.get("requested_by"):
         raise GateError("the requester cannot approve their own change")
+    if approving and by in (card.get("chosen_by") or []):
+        raise GateError("you changed the choices this draft was made from, so you cannot approve it. Another admin "
+                        "can. Or start a new run yourself, and let someone else approve that one")
     if role not in ROLES or not at_least(role, APPROVER_ROLE):
         raise GateError(f"approving a promotion needs the {APPROVER_ROLE} role")
 

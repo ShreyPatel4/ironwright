@@ -7,6 +7,7 @@ who starts the run is the requester and can never approve it.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -148,6 +149,147 @@ def test_without_a_permit_the_approval_is_not_spent(client):
     assert [q["card_id"] for q in _queue(client, owner)] == [card["card_id"]]
     (d / "policies.yaml").write_text(yaml.safe_dump(PERMIT))
     assert decide(client, admin, card).json()["run"]["state"] == "observed"
+
+
+def _permit(c, who, allow, layer="silver"):
+    return c.post(f"{base()}/permits", headers=bearer(who), json={"layer": layer, "allow": allow})
+
+
+def _said(c, who):
+    [p] = c.get(f"{base()}/board", headers=bearer(who)).json()["permits"]
+    return p
+
+
+def test_an_admin_gives_the_permit_on_the_board_and_a_promotion_goes_through(client):
+    """Until now a customer could only do this in a file no screen or route could write."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin, member = join_as(client, owner, "bo", "admin"), join_as(client, owner, "cy", "member")
+    d = workspace(client, owner, permit=False)
+    card = _card(client, owner, start_run(client, owner))
+    assert card["permit"]["allowed"] is False and _said(client, member)["allowed"] is False
+    assert decide(client, admin, card).status_code == 422
+
+    assert _permit(client, member, True).status_code == 403
+    assert _permit(client, owner, True, "gold").status_code == 422
+    assert not (d / "policies.yaml").exists()
+    given = _permit(client, owner, True)
+    assert given.status_code == 200 and given.json()["allowed"] and given.json()["given"], given.text
+    # One exact rule and nothing wider.
+    assert yaml.safe_load((d / "policies.yaml").read_text()) == {"default": "deny", "rules": [
+        {"id": "bridge-promote-silver", "effect": "permit", "principal": "agent:silver-builder",
+         "action": "action:bridge.promote.silver"}]}
+    assert _permit(client, owner, True).status_code == 200      # again changes nothing
+    assert len(yaml.safe_load((d / "policies.yaml").read_text())["rules"]) == 1
+
+    # The permit is not an approval: the requester still cannot approve.
+    assert decide(client, owner, card).status_code == 422
+    assert _card(client, owner, {"card_id": card["card_id"]})["permit"]["allowed"] is True
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+
+    log = client.get(f"{base()}/audit", headers=bearer(member)).json()
+    assert log["intact"] is True
+    permits = [r for r in log["rows"] if r["kind"] == "permit"]
+    assert [(r["actor"], r["status"], r["layer"]) for r in permits] == [(f"user:{owner['user_id']}", "given", "silver")]
+    assert any(r["kind"] == "promote" and r["approved_by"] == f"user:{admin['user_id']}" for r in log["rows"])
+    assert not any(r["kind"] == "step" for r in log["rows"])
+
+
+def test_a_permit_taken_back_stops_the_next_promotion(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner, permit=False)
+    (d / "policies.yaml").write_text(yaml.safe_dump({"default": "deny", "rules": [
+        {"id": "mine", "effect": "forbid", "principal": "service:*", "action": "*"}]}))
+    assert _permit(client, owner, True).status_code == 200
+    card = _card(client, owner, start_run(client, owner))
+    back = _permit(client, admin, False)
+    assert back.status_code == 200 and back.json()["allowed"] is False
+    assert [r["id"] for r in yaml.safe_load((d / "policies.yaml").read_text())["rules"]] == ["mine"]
+    assert decide(client, admin, card).status_code == 422
+    assert [q["card_id"] for q in _queue(client, owner)] == [card["card_id"]]
+    assert _permit(client, admin, False).status_code == 200     # nothing left to take back
+
+
+def test_a_rule_somebody_wrote_by_hand_is_never_changed(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner)
+    was = (d / "policies.yaml").read_text()
+    said = _said(client, owner)
+    assert said["allowed"] is True and said["given"] is False and "silver-builder-promotes" in said["reason"]
+    refused = _permit(client, owner, False)
+    assert refused.status_code == 422 and "silver-builder-promotes" in refused.json()["detail"]
+    (d / "policies.yaml").write_text(yaml.safe_dump({"default": "deny", "rules": [
+        {"id": "no-agents", "effect": "forbid", "principal": "agent:*", "action": "action:bridge.*"}]}))
+    refused = _permit(client, owner, True)
+    assert refused.status_code == 422 and "no-agents" in refused.json()["detail"]
+    assert _said(client, owner)["forbidden"] is True
+    assert "bridge-promote-silver" not in (d / "policies.yaml").read_text() and was
+
+
+def test_no_audit_row_means_no_permit(client, monkeypatch):
+    from ironwright.bridge import gate
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner, permit=False)
+    with monkeypatch.context() as m:
+        m.setattr(gate.BridgeStore, "_append", lambda *a: (_ for _ in ()).throw(OSError(28, "full")))
+        with pytest.raises(OSError):
+            _permit(client, owner, True)
+    assert not (d / "policies.yaml").exists() and _said(client, owner)["allowed"] is False
+
+
+def test_whoever_changed_the_choices_cannot_approve_what_was_drafted_from_them(client):
+    """An admin could change the Map step, reject the card, and approve the redraft of their
+    own choices. The requester never saw them, so one person had decided alone."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo, cy = join_as(client, owner, "bo", "admin"), join_as(client, owner, "cy", "admin")
+    d = workspace(client, owner)
+    first = _card(client, owner, start_run(client, owner))
+    assert first["chosen_by"] == []
+    assert _rewrite(client, bo, policies={"holder": "policy_holder"}).status_code == 200
+    live = digest(d / "models")
+    again = decide(client, bo, first, "reject", reason="use my names").json()["run"]
+    card = _card(client, owner, again)
+    assert card["chosen_by"] == [f"user:{bo['user_id']}"]
+    refused = decide(client, bo, card)
+    assert refused.status_code == 422 and "changed the choices" in refused.json()["detail"]
+    assert digest(d / "models") == live
+    assert decide(client, cy, card).json()["run"]["state"] == "observed"
+
+
+def test_two_admins_are_never_stuck_after_one_changed_the_choices(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    workspace(client, owner)
+    start_run(client, owner)
+    _rewrite(client, bo, policies={"holder": "policy_holder"})
+    # Bo asks, so Bo answers for the choices, and the other admin approves.
+    card = _card(client, bo, start_run(client, bo))
+    assert card["chosen_by"] == []
+    assert decide(client, bo, card).status_code == 422
+    assert decide(client, owner, card).json()["run"]["state"] == "observed"
+
+
+def test_saving_the_same_choices_again_makes_nobody_an_author(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    workspace(client, owner)
+    first = _card(client, owner, start_run(client, owner))
+    assert _rewrite(client, bo).status_code == 200
+    again = decide(client, bo, first, "reject", reason="once more").json()["run"]
+    card = _card(client, owner, again)
+    assert card["chosen_by"] == [] and decide(client, bo, card).json()["run"]["state"] == "observed"
+
+
+def test_a_card_from_before_this_field_still_matches_its_hash():
+    from ironwright.bridge.gate import Change
+
+    old = Change(layer="silver", models={"01_a.sql": "select 1 as a"}, agent="agent:x", requested_by="user:y")
+    body = {k: v for k, v in old.to_dict().items() if k not in ("note", "chosen_by")}
+    was = hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+    assert Change.from_dict(body).content_hash() == was
+    old.chosen_by = ["user:z"]
+    assert old.content_hash() != was                            # and a name in it is signed
 
 
 def test_a_promotion_that_fails_changes_nothing_and_can_be_tried_again(client, monkeypatch):
@@ -522,12 +664,13 @@ def test_another_org_cannot_see_or_decide_anything(client):
     assert (d / "bridge").resolve().is_relative_to(tenant_dir(a["org_id"]).resolve())
 
     b = signup(client, "bo@example.com", "Org Bo")
-    for path in (f"{base()}/board", f"{base()}/cards", f"{base()}/cards/{out['card_id']}"):
+    for path in (f"{base()}/board", f"{base()}/cards", f"{base()}/audit", f"{base()}/cards/{out['card_id']}"):
         r = client.get(path, headers=bearer(b))
         assert r.status_code == 404, path
         assert out["card_id"] not in r.text
     assert decide(client, b, card).status_code == 404
     assert client.post(f"{base()}/runs", headers=bearer(b), json={}).status_code == 404
+    assert _permit(client, b, True).status_code == 404
 
     # B's own workspace under the same name answers for B alone.
     workspace(client, b)

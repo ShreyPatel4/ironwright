@@ -91,6 +91,8 @@ export const api = {
   bridgeCard: (ws, id) => req(`/workspaces/${ws}/bridge/cards/${encodeURIComponent(id)}`),
   bridgeRun: (ws, body = {}) => post(`/workspaces/${ws}/bridge/runs`, body),
   bridgeDecide: (ws, id, body) => post(`/workspaces/${ws}/bridge/cards/${encodeURIComponent(id)}/decide`, body),
+  bridgePermit: (ws, layer, allow) => post(`/workspaces/${ws}/bridge/permits`, { layer, allow }),
+  bridgeAudit: (ws) => req(`/workspaces/${ws}/bridge/audit`),
   escalate: (ws, body) => post(`/workspaces/${ws}/escalations`, body),
   decideEscalation: (ws, id, body) => post(`/workspaces/${ws}/escalations/${id}/decide`, body),
   asOf: (ws, type, id, ts) => req(`/workspaces/${ws}/objects/${type}/${encodeURIComponent(id)}/asof?ts=${encodeURIComponent(ts)}`),

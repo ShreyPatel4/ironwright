@@ -121,10 +121,13 @@ stateDiagram-v2
   card: the diff, before and after samples, scores, lineage and the compliance result, all cited by
   evidence id. It goes to the human inbox (the approvals we ship today, extended to pipeline changes).
 - **Approved.** A human with the right role approves. Never the requester, never an agent
-  (segregation of duties, already enforced by G6).
+  (segregation of duties, already enforced by G6). Someone who changed the choices behind a draft
+  after it was asked for cannot approve it either.
 - **Promoted.** The agent applies the change with the supervisor watching that exact action, using the
   same `act()` order we use today: idempotency, policy, params, preconditions, approval, edits, outbox,
-  audit. Nothing irreversible happens before `interrupt()`.
+  audit. Nothing irreversible happens before `interrupt()`. The policy starts at deny. An admin gives
+  the agent its permit for a layer on the Run board, or takes it back, and both land in the bridge's
+  audit chain. The permit approves nothing by itself.
 - **Observed.** Monitors watch freshness, drift and DQ. A breach reopens the item and escalates. It does
   not quietly patch production.
 

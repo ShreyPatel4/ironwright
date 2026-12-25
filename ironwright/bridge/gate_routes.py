@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import auth
@@ -26,14 +26,15 @@ from ..legacy import IngestError, read_upload
 from ..packs import list_packs
 from ..tenancy.models import Ctx, at_least
 from ..tenancy.service import role_in
-from . import evaluate, gate, supervisor
+from . import evaluate, gate, permits, supervisor
 
 router = APIRouter()
 log = logging.getLogger("ironwright.bridge")
 CtxDep = Annotated[Ctx, Depends(auth.ctx)]
 NO_CARD = "no such card"
 NO_PERMIT = ("this workspace's policy does not let the agent promote into {layer}, so I recorded nothing. "
-             "The card still waits here. Permit action:bridge.promote.{layer} for {agent} first")
+             "The card still waits here. Permit it on the Run board first. The rule is action:bridge.promote.{layer} "
+             "for {agent}")
 GONE = "the person who asked for this change can no longer ask for one in your org, so it cannot be approved"
 TRY_AGAIN = "your approval is kept, and the promotion did not finish. Open the card and try again"
 NOT_HERE = "the bridge runs on a workspace built from your own uploads"
@@ -43,6 +44,12 @@ class RunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # A test on a handful of rows proves nothing, and the requester picks this number.
     sample_rows: int = Field(default=gate.SAMPLE_ROWS, ge=gate.SAMPLE_ROWS, le=5000)
+
+
+class PermitBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    layer: str = Field(max_length=32)
+    allow: bool
 
 
 class DecideBody(BaseModel):
@@ -81,7 +88,8 @@ def _writer(d: Path):
     return write
 
 
-def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int) -> supervisor.Supervisor:
+def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
+                run: dict[str, Any] | None = None) -> supervisor.Supervisor:
     d = _folder(c, name)
     if d is None:
         raise HTTPException(422, NOT_HERE)
@@ -110,12 +118,47 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int) ->
 
     return supervisor.Supervisor(store, agent, bronze, policy=pack.policies, writer=_writer(d),
                                  live_models=live, sample_rows=sample_rows, pii=pii,
-                                 source={"kind": "silver_draft", "workspace": name})
+                                 source={"kind": "silver_draft", "workspace": name, "choices": saved.get("rev", 0)},
+                                 chosen_by=_chose_since(saved, run))
+
+
+def _chose_since(saved: dict[str, Any], run: dict[str, Any] | None) -> list[str]:
+    """Who changed the choices after this run was asked for. The requester answers for the
+    choices as they stood then. A later change is somebody else's work, and they may not approve it."""
+    if run is None:
+        return []
+    asked = (run.get("source") or {}).get("choices", 0)
+    return [who for who, rev in (saved.get("chose") or {}).items() if rev > asked]
 
 
 @router.get("/workspaces/{name}/bridge/board")
 def get_board(name: str, c: CtxDep) -> dict[str, Any]:
-    return supervisor.board(_store(c, name))
+    here = _folder(c, name) is not None
+    return {**supervisor.board(_store(c, name)), "permits": permits.states(c.org_id, name) if here else []}
+
+
+@router.post("/workspaces/{name}/bridge/permits")
+def post_permit(name: str, body: PermitBody, c: CtxDep) -> dict[str, Any]:
+    if _folder(c, name) is None:
+        raise HTTPException(422, NOT_HERE)
+    try:
+        return permits.change(c.org_id, name, body.layer, body.allow, c.principal)
+    except (gate.GateError, wt.WorkspaceError) as e:
+        raise HTTPException(422, str(e)) from e
+
+
+@router.get("/workspaces/{name}/bridge/audit")
+def get_audit(name: str, c: CtxDep, limit: Annotated[int, Query(ge=1, le=500)] = 50) -> dict[str, Any]:
+    """The gate's own hash chain, newest first. The supervisor's steps are counted and not
+    listed: they say what ran, and the other rows say who decided what."""
+    store = _store(c, name)
+    if store is None:
+        return {"intact": True, "total": 0, "rows": []}
+    keep = ("seq", "ts", "actor", "kind", "status", "layer", "run_id", "card_id", "approved_by", "reason", "hash")
+    with store.locked():
+        rows, intact = store.audit_rows(), store.verify_audit_chain()
+    listed = [{k: r.get(k) for k in keep} for r in reversed(rows) if r.get("kind") != "step"]
+    return {"intact": intact, "total": len(rows), "rows": listed[:limit]}
 
 
 @router.get("/workspaces/{name}/bridge/cards")
@@ -133,7 +176,8 @@ def get_card(name: str, card_id: str, c: CtxDep) -> dict[str, Any]:
         if store is None:
             raise gate.GateError("no such card")
         card = store.card(card_id)
-        return {**card, "unfinished": gate.unfinished(card, store.run(card["run_id"]))}
+        run = store.run(card["run_id"])
+        return {**card, "unfinished": gate.unfinished(card, run), "permit": _permit(c, name, run)}
     except gate.GateError as e:
         raise HTTPException(404, NO_CARD) from e
 
@@ -153,6 +197,22 @@ def post_run(name: str, body: RunBody, c: CtxDep) -> dict[str, Any]:
 
 @router.post("/workspaces/{name}/bridge/cards/{card_id}/decide")
 def post_decide(name: str, card_id: str, body: DecideBody, c: CtxDep) -> dict[str, Any]:
+    # A permit taken back while this decides must stop it, so the two take turns.
+    d = _folder(c, name)
+    with wt.governed_lock(d) if d is not None else nullcontext():
+        return _decide(name, card_id, body, c)
+
+
+def _permit(c: Ctx, name: str, run: dict[str, Any]) -> dict[str, Any] | None:
+    """What the policy says about this very change. None when a file cannot be read."""
+    try:
+        decision = gate.permit(run, wt.load_workspace(c.org_id, name).policies)
+    except wt.WorkspaceError:
+        return None
+    return {"allowed": decision.allowed, "reason": decision.reason}
+
+
+def _decide(name: str, card_id: str, body: DecideBody, c: Ctx) -> dict[str, Any]:
     store = _store(c, name)
     try:
         if store is None:
@@ -163,7 +223,7 @@ def post_decide(name: str, card_id: str, body: DecideBody, c: CtxDep) -> dict[st
     # Build what resumes the run first: a decision recorded with nothing able to act on it
     # would leave the run Approved with no route to wake it.
     run = store.run(card["run_id"])
-    sup = _supervisor(c, name, store, run["sample_rows"])
+    sup = _supervisor(c, name, store, run["sample_rows"], run)
     if body.decision == "approve":
         _could_promote(c, card, run, sup)
     elif gate.unfinished(card, run):
