@@ -358,32 +358,81 @@ def test_a_step_that_ends_after_you_went_back_leaves_you_there(browser, stack): 
     expect()(page).to_have_url(re.compile("#setup/profile$"))
 
 
-def test_a_list_that_answers_after_sign_out_is_not_shown_to_the_next_person(browser, stack, org):  # noqa: F811
-    stack.signup("other@b.test", "Other Org")
-    page = tab(browser, stack, org, "#w/north/ask")
-    is_on(page, "Ask", "#w/north/ask")
+def hold_lists(page):
+    """Holds every answer to GET /workspaces. The first is fetched now, with who is signed in now."""
     held = []
 
     def hold(x):
-        # The answer is A's: fetched now, delivered later.
-        if x.request.method == "GET" and not held:
-            held.append((x, x.fetch()))
-        else:
+        if x.request.method != "GET":
             x.continue_()
+        else:
+            held.append((x, x.fetch() if not held else None))
 
     page.route("**/workspaces", hold)
+    return held
+
+
+@pytest.mark.parametrize("at_the_door", [True, False])
+def test_a_list_that_answers_after_sign_out_is_not_shown_to_the_next_person(browser, stack, org, at_the_door):  # noqa: F811
+    """Every later list stays held, so nothing can paper over A's."""
+    stack.signup("other@b.test", "Other Org")
+    page = tab(browser, stack, org, "#w/north/ask")
+    is_on(page, "Ask", "#w/north/ask")
+    held = hold_lists(page)
     rail(page, "Workspaces").click()
     page.get_by_text("sign out", exact=True).click()
+    expect()(page.get_by_role("button", name=DOOR)).to_be_visible()
+    while not held:
+        page.wait_for_timeout(50)
+    if at_the_door:
+        held[0][0].fulfill(response=held[0][1])
+        page.wait_for_timeout(200)
+    page.evaluate("localStorage.setItem('iw.onboarded', '1')")
     page.get_by_label("email").fill("other@b.test")
     page.get_by_label("password").fill(PASSWORD)
     page.get_by_role("button", name=DOOR).click()
-    expect()(page.locator("nav.rail, nav[aria-label=steps]").first).to_be_visible()
-    route, answer = held[0]
-    route.fulfill(response=answer)
     page.evaluate("location.hash = '#workspaces'")
-    expect()(page.locator("button.card").first).to_be_visible()
+    expect()(rail(page, "Workspaces")).to_be_visible()
+    if not at_the_door:
+        held[0][0].fulfill(response=held[0][1])
+    page.wait_for_timeout(400)
+    assert card(page, "north").count() == 0
+
+
+def test_an_invite_to_another_org_drops_the_old_orgs_list_at_once(browser, stack, org):  # noqa: F811
+    b = stack.signup("other@b.test", "Other Org")
+    r = stack.http.post(f"/orgs/{b['org_slug']}/invites", json={"email": "new@b.test", "role": "member"},
+                        headers={"Authorization": f"Bearer {b['token']}"})
+    page = tab(browser, stack, org, "#workspaces")
+    expect()(card(page, "north")).to_be_visible()
+    page.evaluate("t => { location.hash = '#invite=' + t }", r.json()["token"])
+    page.get_by_label("choose a password").fill(PASSWORD)
+    hold_lists(page)
+    page.get_by_role("button", name="Join the org").click()
+    expect()(page.get_by_label("choose a password")).to_have_count(0)
+    page.evaluate("location.hash = '#workspaces'")
+    expect()(rail(page, "Workspaces")).to_be_visible()
     page.wait_for_timeout(300)
-    expect()(card(page, "north")).to_have_count(0)
+    assert card(page, "north").count() == 0
+
+
+@pytest.mark.parametrize("start", ["#workspaces", "#ask"])
+def test_a_new_organization_that_ends_after_you_moved_on_leaves_you_there(browser, stack, org, start):  # noqa: F811
+    page = tab(browser, stack, org, start)
+    page.get_by_role("button", name="New organization").click()
+    page.get_by_label("workspace name").fill("slow")
+    page.get_by_label("stores (4 to 64)").fill("4")
+    held = []
+    page.route("**/workspaces", lambda x: held.append(x) if x.request.method == "POST" else x.continue_())
+    page.get_by_role("button", name="Create", exact=True).click()
+    page.evaluate("location.hash = '#w/north/audit'")
+    is_on(page, "Audit", "#w/north/audit")
+    with page.expect_response(lambda x: x.request.method == "GET" and x.url.endswith("/workspaces"), timeout=60_000):
+        held[0].continue_()
+    page.wait_for_timeout(300)
+    is_on(page, "Audit", "#w/north/audit")
+    page.go_back()  # Audit was a step of its own. #ask now has a last workspace to open.
+    expect()(page).to_have_url(re.compile("#workspaces$" if start == "#workspaces" else "#w/north/ask$"))
 
 
 @pytest.fixture()
