@@ -15,9 +15,15 @@ from ..tenancy.models import ROLES
 from ..workspaces_tenant import _rejoin_decimal
 
 MAX_BYTES = 256 * 1024
+TOO_LARGE = f"gold.yaml is too large (the cap is {MAX_BYTES // 1024} KiB)"
 FILE = "gold.yaml"
 MAX_ITEMS = 200
 MAX_RULES = 50
+# The planner walks every column of every mart on each read, and a viewer may read.
+MAX_COLUMNS = 1000
+MAX_MART_COLUMNS = 2000
+MAX_NODES = 20_000
+MAX_DEPTH = 12
 
 _IDENT = re.compile(r"[a-z][a-z0-9_]{0,62}")
 _USE_CASE_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -34,6 +40,43 @@ _RULE_NAME = re.compile(r"\b[a-z_][a-z0-9_]*\b")
 
 class GoldError(ValueError):
     """A contract the bridge cannot plan against, in words a person can act on."""
+
+
+class _Loader(yaml.SafeLoader):
+    """No aliases. A few lines of them can stand for gigabytes, and a contract needs none."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            raise GoldError("gold.yaml uses a YAML alias (*name): write the value out")
+        return super().compose_node(parent, index)
+
+
+def _show(v: Any) -> str:
+    """A value for an error message, short whatever was sent."""
+    if v is None or isinstance(v, (str, bool, float)):
+        return repr(v if not isinstance(v, str) else v[:60])
+    return f"a {type(v).__name__}"
+
+
+def _bounded(raw: Any) -> Any:
+    """Refuses what no contract needs, before anything reads it: too deep, too many values,
+    or text that cannot be written to a file."""
+    left, todo = MAX_NODES, [(raw, 0)]
+    while todo:
+        v, depth = todo.pop()
+        left -= 1
+        if left < 0 or depth > MAX_DEPTH:
+            raise GoldError("the gold contract holds too much, or is nested too deep")
+        if isinstance(v, dict):
+            todo += [(x, depth + 1) for kv in v.items() for x in kv]
+        elif isinstance(v, list):
+            todo += [(x, depth + 1) for x in v]
+        elif isinstance(v, str):
+            try:
+                v.encode()
+            except UnicodeEncodeError as e:
+                raise GoldError("the gold contract holds a character that is not valid text") from e
+    return raw
 
 
 def _mapping(v: Any, where: str) -> dict[str, Any]:
@@ -53,7 +96,7 @@ def _listing(v: Any, where: str, *, required: bool = True) -> list[Any]:
 
 
 def _only(d: dict[str, Any], allowed: set[str], where: str, required: set[str] = frozenset()) -> None:
-    extra = sorted(str(k) for k in set(d) - allowed)
+    extra = sorted(str(k)[:60] for k in set(d) - allowed)
     if extra:
         raise GoldError(f"{where}: unknown field {extra[0]}. Coverage is the planner's call, not the contract's.")
     missing = sorted(required - set(d))
@@ -63,7 +106,7 @@ def _only(d: dict[str, Any], allowed: set[str], where: str, required: set[str] =
 
 def _ident(v: Any, where: str) -> str:
     if not isinstance(v, str) or not _IDENT.fullmatch(v):
-        raise GoldError(f"{where}: {v!r} is not a name (lowercase letters, digits and underscores)")
+        raise GoldError(f"{where}: {_show(v)} is not a name (lowercase letters, digits and underscores)")
     return v
 
 
@@ -77,7 +120,7 @@ def _type(v: Any, where: str) -> str:
     t = " ".join(str(v).split()).lower() if isinstance(v, str) else None
     m = _TYPE.fullmatch(t or "")
     if not m:
-        raise GoldError(f"{where}: type {v!r} is not one I know (string, int, double, bool, date, timestamp, decimal(p,s))")
+        raise GoldError(f"{where}: type {_show(v)} is not one I know (string, int, double, bool, date, timestamp, decimal(p,s))")
     if m.group(1) is not None:
         p, s = int(m.group(1)), int(m.group(2))
         if not 0 < p <= 38 or s > p:
@@ -99,14 +142,14 @@ def _use_case(raw: Any, i: int) -> dict[str, Any]:
     d = _mapping(raw, where)
     _only(d, {"id", "audience", "question", "freshness", "consumer"}, where, {"id", "question"})
     if not isinstance(d["id"], str) or not _USE_CASE_ID.fullmatch(d["id"]):
-        raise GoldError(f"{where}: id {d['id']!r} is lowercase letters, digits and dashes")
+        raise GoldError(f"{where}: id {_show(d['id'])} is lowercase letters, digits and dashes")
     out = {"id": d["id"], "audience": _text(d.get("audience") or "not named yet", f"{where}.audience"),
            "question": _text(d["question"], f"{where}.question", 600),
            "freshness": _text(d.get("freshness") or "not set", f"{where}.freshness")}
     consumer = _mapping(d.get("consumer") or {"type": "bi", "target": "not set"}, f"{where}.consumer")
     _only(consumer, {"type", "target"}, f"{where}.consumer", {"type"})
     if consumer["type"] not in CONSUMERS:
-        raise GoldError(f"{where}.consumer: type {consumer['type']!r} is one of {', '.join(CONSUMERS)}")
+        raise GoldError(f"{where}.consumer: type {_show(consumer['type'])} is one of {', '.join(CONSUMERS)}")
     out["consumer"] = {"type": consumer["type"], "target": _text(consumer.get("target") or "not set", f"{where}.consumer.target")}
     return out
 
@@ -158,8 +201,8 @@ def _mart(raw: Any, i: int, tables: dict[str, dict[str, Any]], use_cases: set[st
             raise GoldError(f"{where}.from names {t}, which is not a declared dimension or fact")
     columns = {c["name"] for t in sources for c in tables[t]["columns"]}
     use_case = d.get("use_case")
-    if use_case is not None and use_case not in use_cases:
-        raise GoldError(f"{where}: use_case {use_case!r} is not one of the declared use cases")
+    if use_case is not None and (not isinstance(use_case, str) or use_case not in use_cases):
+        raise GoldError(f"{where}: use_case {_show(use_case)} is not one of the declared use cases")
     rules = []
     for j, r in enumerate(_listing(d.get("rules"), f"{where}.rules", required=False)[:MAX_RULES]):
         rule = " ".join(_text(r, f"{where}.rules[{j}]", 200).split())
@@ -171,14 +214,14 @@ def _mart(raw: Any, i: int, tables: dict[str, dict[str, Any]], use_cases: set[st
     _only(access, {"roles", "masking"}, f"{where}.access")
     roles = _listing(access.get("roles") or ["member"], f"{where}.access.roles")
     for r in roles:
-        if r not in ROLES:
-            raise GoldError(f"{where}.access: role {r!r} is one of {', '.join(ROLES)}")
+        if not isinstance(r, str) or r not in ROLES:
+            raise GoldError(f"{where}.access: role {_show(r)} is one of {', '.join(ROLES)}")
     masking = _mapping(access.get("masking") or {}, f"{where}.access.masking")
     for col, how in masking.items():
         if col not in columns:
-            raise GoldError(f"{where}.access.masking names {col}, which no table in from has")
+            raise GoldError(f"{where}.access.masking names {_show(col)}, which no table in from has")
         if how not in MASKING:
-            raise GoldError(f"{where}.access.masking: {how!r} is one of {', '.join(MASKING)}")
+            raise GoldError(f"{where}.access.masking: {_show(how)} is one of {', '.join(MASKING)}")
     out = {"name": name, "from": sources, "use_case": use_case, "rules": rules,
            "access": {"roles": list(dict.fromkeys(roles)), "masking": dict(sorted(masking.items()))}}
     if d.get("grain") is not None:
@@ -188,7 +231,7 @@ def _mart(raw: Any, i: int, tables: dict[str, dict[str, Any]], use_cases: set[st
 
 def validate(raw: Any) -> dict[str, Any]:
     """The contract, normalized, or GoldError. Pure: no disk, no clock."""
-    d = _mapping(raw, "the gold contract")
+    d = _mapping(_bounded(raw), "the gold contract")
     _only(d, {"kind", "version", "use_cases", "dimensions", "facts", "marts"}, "the gold contract",
           {"kind", "version", "marts"})
     if d["kind"] != "gold-contract":
@@ -201,21 +244,35 @@ def validate(raw: Any) -> dict[str, Any]:
     facts = [_table(t, "facts", i) for i, t in enumerate(_listing(d.get("facts"), "facts", required=False))]
     _unique([t["name"] for t in dims + facts], "dimensions and facts")
     tables = {t["name"]: t for t in dims + facts}
+    if sum(len(t["columns"]) for t in tables.values()) > MAX_COLUMNS:
+        raise GoldError(f"the dimensions and facts hold more than {MAX_COLUMNS} columns together")
     marts = [_mart(m, i, tables, {u["id"] for u in use_cases}) for i, m in enumerate(_listing(d["marts"], "marts"))]
     if not marts:
         raise GoldError("declare at least one mart: the planner works backward from marts")
     _unique([m["name"] for m in marts] + list(tables), "marts, dimensions and facts")
-    return {"kind": "gold-contract", "version": 1, "use_cases": use_cases, "dimensions": dims, "facts": facts, "marts": marts}
+    if sum(len(tables[t]["columns"]) for m in marts for t in m["from"]) > MAX_MART_COLUMNS:
+        raise GoldError(f"the marts hold more than {MAX_MART_COLUMNS} columns together")
+    out = {"kind": "gold-contract", "version": 1, "use_cases": use_cases, "dimensions": dims, "facts": facts, "marts": marts}
+    if len(dump(out).encode()) > MAX_BYTES:  # what is saved, which can be longer than what was sent
+        raise GoldError(TOO_LARGE)
+    return out
+
+
+def load(text: str) -> Any:
+    """The YAML as plain values, within bounds and not yet checked against the schema."""
+    try:
+        if len(text.encode()) > MAX_BYTES:
+            raise GoldError(TOO_LARGE)
+        return _bounded(yaml.load(text, _Loader))  # noqa: S506  a SafeLoader that takes no aliases
+    except GoldError:
+        raise
+    # PyYAML lets ValueError out for a date or number that cannot be, TypeError for a key it cannot hash.
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError) as e:
+        raise GoldError("gold.yaml is not valid YAML") from e
 
 
 def parse(text: str) -> dict[str, Any]:
-    if len(text.encode()) > MAX_BYTES:
-        raise GoldError(f"gold.yaml is too large (the cap is {MAX_BYTES // 1024} KiB)")
-    try:
-        raw = yaml.safe_load(text)
-    except yaml.YAMLError as e:
-        raise GoldError("gold.yaml is not valid YAML") from e
-    return validate(raw)
+    return validate(load(text))
 
 
 def dump(contract: dict[str, Any]) -> str:

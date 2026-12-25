@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Err } from "./components.jsx";
 import { api } from "./api.js";
-import { useRoute } from "./route.js";
+import { parse, useRoute } from "./route.js";
 import Pipeline from "./views/Pipeline.jsx";
 import Explorer from "./views/Explorer.jsx";
 import Ontology from "./views/Ontology.jsx";
@@ -90,8 +90,8 @@ function NewOrganization({ onCreated, startOpen = false }) {
   async function create() {
     setBusy(true); setErr(null);
     try {
-      await api.createWorkspace({ name, archetype, size: Number(size), seed: Number(seed) });
-      const made = name;
+      // The server may give it another name, with your org in front.
+      const { name: made } = await api.createWorkspace({ name, archetype, size: Number(size), seed: Number(seed) });
       setOpen(false); setName("");
       onCreated(made);
     } catch (e) { setErr(e); }
@@ -190,6 +190,7 @@ export default function App() {
       localStorage.removeItem("iw.onboarded");
     } catch { /* fine */ }
     setCsrf(null);
+    asking.current += 1;
     setSession(null); setWorkspaces(null);
     go({ at: null }, { replace: true });
   }
@@ -213,17 +214,25 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Only the newest answer counts. One that a sign out overtook would show the next person
+  // this org's list.
+  const asking = useRef(0);
   const refresh = useCallback(async () => {
+    const mine = ++asking.current;
     try {
       const w = await api.workspaces();
+      if (mine !== asking.current) return w;
       setWorkspaces(w);
       setErr(null);
       return w;
-    } catch (e) { setErr(e); return []; }
+    } catch (e) { if (mine === asking.current) setErr(e); return []; }
   }, []);
   // Workspaces need a session, so the first load waits for one.
   const setupFirst = !!session?.mfa_setup_required;
   useEffect(() => { if (session && !setupFirst) refresh(); }, [refresh, session?.org_id, session?.user_id, setupFirst]);
+  // The list is read again each time it comes on screen, by a click or by Back.
+  const listing = route.at === "workspaces" || route.at === "short";
+  useEffect(() => { if (listing && session && !setupFirst) refresh(); }, [listing]);
   const [devOpen, setDevOpen] = useState(false);
   useEffect(() => { api.authStatus().then((s) => setDevOpen(!!s.dev_open)).catch(() => {}); }, []);
   const devBadge = devOpen && (
@@ -283,7 +292,8 @@ export default function App() {
 
   const openView = useCallback((v) => go({ at: "ws", ws: wsName, view: v }), [go, wsName]);
   function openWorkspace(w, v = null) {
-    go({ at: "ws", ws: w.name, view: v ?? firstView(w) });
+    // A short link is half an address. The answer replaces it, or Back would ask again.
+    go({ at: "ws", ws: w.name, view: v ?? firstView(w) }, { replace: route.at === "short" });
   }
   const setStep = useCallback((tab, how) => go({ at: "setup", tab }, how), [go]);
 
@@ -350,7 +360,7 @@ export default function App() {
     return (
       <main style={{ margin: "0 auto" }}>
         <Onboarding onChoose={chooseStart} onSignOut={signOut} setStep={setStep} step={route.tab}
-                    onSkip={() => { setOnboarded(); go({ at: "workspaces" }); refresh(); }} />
+                    onSkip={() => { setOnboarded(); go({ at: "workspaces" }); }} />
       </main>
     );
   }
@@ -361,7 +371,7 @@ export default function App() {
       <nav className="rail">
         <div className="mark"><b>Ironwright</b>legacy systems to governed agents</div>
         <button aria-current={route.at === "workspaces" || route.at === "short"}
-                onClick={() => { go({ at: "workspaces" }); refresh(); }}>
+                onClick={() => { go({ at: "workspaces" }); if (listing) refresh(); }}>
           Workspaces
         </button>
         <button aria-current={route.at === "settings"} onClick={() => go({ at: "settings" })}>
@@ -452,7 +462,11 @@ export default function App() {
         {notHere && <p className="note">{WORKSPACE_ONLY_REASON}</p>}
         {ws && Active && (
           <Active key={ws.name}
-                  onDeleted={async () => { go({ at: "workspaces" }, { replace: true }); await refresh(); }}
+                  onDeleted={async () => {
+                    // The delete can end after you moved on, and then you stay where you are.
+                    if (parse(location.hash, VIEW_KEYS).ws === ws.name) go({ at: "workspaces" }, { replace: true });
+                    await refresh();
+                  }}
                   refresh={refresh} setView={openView} ws={ws} />
         )}
       </main>

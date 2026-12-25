@@ -220,6 +220,55 @@ def test_an_api_token_reads_the_plan_and_cannot_spend_on_narration(world, monkey
     assert w["c"].put(f"/workspaces/{SLUG}/gold", headers=head, json={"yaml": w["yaml"]}).status_code == 403
 
 
+def _use_case(**over):
+    return "kind: gold-contract\nversion: 1\nmarts: []\nuse_cases:\n  - " + json.dumps({"id": "a", "question": "q", **over})
+
+
+ALIASES = "a: &a [x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nkind: *b\n"
+
+
+@pytest.mark.parametrize("text", [
+    ALIASES, "[" * 5000, "kind: 2026-13-45", "version: " + "9" * 5000, "? [a]\n: b", "? {a: b}\n: c",
+    "a: [" * 14 + "]" * 14, _use_case(id=["x"] * 500), _use_case(id="x" * 100_000)],
+    ids=["aliases", "nesting", "date", "digits", "list key", "map key", "depth", "list id", "long id"])
+def test_hostile_yaml_is_a_short_422(world, text):
+    r = _put(world, yaml=text)
+    assert r.status_code == 422 and len(r.text) < 400, r.text[:400]
+
+
+def test_a_hostile_contract_object_is_a_short_422_and_saves_nothing(world):
+    w = world
+    for change in ({"use_case": ["x"]}, {"use_case": {"a": 1}}, {"access": {"roles": [["x"]]}},
+                   {"access": {"masking": {"holder_name": ["x"] * 500}}}, {"grain": "\ud800"}):
+        bad = yaml.safe_load(w["yaml"])
+        bad["marts"][0].update(change)
+        body = json.dumps({"contract": bad})
+        r = w["c"].put(f"/workspaces/{SLUG}/gold", content=body,
+                       headers={**bearer(w["a"]), "content-type": "application/json"})
+        assert r.status_code == 422 and len(r.text) < 400, (change, r.text[:400])
+    assert w["c"].get(f"/workspaces/{SLUG}/gold", headers=bearer(w["a"])).json()["contract"] is None
+
+
+def test_a_contract_has_a_size_the_planner_can_answer(world):
+    """Columns are cheap to declare and every mart multiplies them, on a route a viewer can call."""
+    def contract(tables, columns, marts):
+        cols = [{"name": f"c{i}", "type": "string"} for i in range(columns)]
+        facts = [{"name": f"f{i}", "columns": cols} for i in range(tables)]
+        return {"kind": "gold-contract", "version": 1, "facts": facts,
+                "marts": [{"name": f"m{i}", "from": [f["name"] for f in facts]} for i in range(marts)]}
+    assert "1000 columns" in _put(world, contract=contract(6, 200, 1)).json()["detail"]
+    assert "2000 columns" in _put(world, contract=contract(5, 200, 3)).json()["detail"]
+    assert _put(world, contract=contract(5, 200, 2)).status_code == 200
+    plan = world["c"].get(f"/workspaces/{SLUG}/bridge/plan", headers=bearer(world["a"]))
+    assert plan.status_code == 200 and len(plan.content) < 3_000_000, len(plan.content)
+
+
+def test_a_model_reply_that_is_a_bomb_becomes_a_skeleton(world, monkeypatch):
+    _with_model(monkeypatch, Model(ALIASES))
+    r = world["c"].post(f"/workspaces/{SLUG}/gold/draft", headers=bearer(world["a"]), json={"use_cases": ["x"]})
+    assert r.status_code == 200 and r.json()["valid"] is False and len(r.text) < 2000
+
+
 def test_draft_body_is_bounded(world):
     w = world
     url = f"/workspaces/{SLUG}/gold/draft"
