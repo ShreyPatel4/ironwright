@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Err } from "../components.jsx";
 import ActionsStep from "./onboarding/ActionsStep.jsx";
 import AskStep from "./onboarding/AskStep.jsx";
@@ -30,27 +30,39 @@ function Account({ me }) {
 const VIEWS = { upload: UploadStep, profile: ProfileStep, map: MapStep, run: RunStep,
                 ontology: OntologyStep, actions: ActionsStep, ask: AskStep };
 
-export default function Onboarding({ onChoose, onSkip, onSignOut }) {
+export default function Onboarding({ onChoose, onSkip, onSignOut, setStep, step }) {
   const [journey, setJourney] = useState(null);
-  const [viewing, setViewing] = useState(null);
   const [err, setErr] = useState(null);
 
   const load = useCallback(async () => {
     setErr(null);
-    try { setJourney(await loadJourney()); } catch (e) { setErr(e); }
+    try {
+      const j = await loadJourney();
+      setJourney(j);
+      return j;
+    } catch (e) { setErr(e); return null; }
   }, []);
   useEffect(() => { load(); }, [load]);
 
   // A finished step asks for the next one, and the server decides which. Upload names
   // Profile, because a quick worker can finish before you have read the result.
+  // A step can finish after you left the wizard, and then it must not bring you back.
+  const here = useRef(false);
+  useEffect(() => { here.current = true; return () => { here.current = false; }; }, []);
   const advance = useCallback(async (to = null) => {
-    await load();
-    setViewing(to);
-  }, [load]);
+    if (!here.current) return;
+    const j = await load();
+    if (here.current && j) setStep(to ?? furthestStep(j));
+  }, [load, setStep]);
 
   const furthest = journey ? furthestStep(journey) : null;
   const reached = STEPS.findIndex(([k]) => k === furthest);
-  const current = viewing ?? furthest;
+  // The address names the step. One you have not reached yet, or none, means the furthest.
+  const asked = STEPS.findIndex(([k]) => k === step);
+  const current = asked >= 0 && asked <= reached ? step : furthest;
+  useEffect(() => {
+    if (furthest && step !== current) setStep(current, { replace: true });
+  }, [current, furthest, setStep, step]);
   const View = VIEWS[current];
 
   return (
@@ -63,7 +75,7 @@ export default function Onboarding({ onChoose, onSkip, onSignOut }) {
           {STEPS.map(([key, label], i) => (
             <button aria-current={current === key ? "step" : undefined}
                     className="btn ghost" disabled={i > reached} key={key}
-                    onClick={() => setViewing(key)}
+                    onClick={() => setStep(key)}
                     style={{ borderColor: current === key ? "var(--accent)" : undefined,
                              color: current === key ? "var(--accent)" : undefined,
                              fontSize: 12.5, padding: "4px 10px" }}
