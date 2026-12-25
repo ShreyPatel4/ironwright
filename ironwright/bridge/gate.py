@@ -60,6 +60,7 @@ MAX_ATTEMPTS = 3
 APPROVER_ROLE = "admin"
 LAYERS = ("silver", "gold")
 SAMPLE_ROWS = 200
+UNKNOWN = "unknown"  # in chosen_by: something changed and no name is on it
 PROMOTE_STEPS = ("idempotency", "policy", "params", "preconditions", "approval", "edits", "outbox", "audit")
 
 _MODEL_FILE = re.compile(r"[a-z0-9][a-z0-9_]{0,62}\.sql")
@@ -245,6 +246,23 @@ class BridgeStore:
                 return False
             prev = row["hash"]
         return True
+
+    def audit_report(self) -> tuple[list[dict[str, Any]], bool]:
+        """The rows and whether the chain holds, for a reader. Damage is an answer here and never
+        an error: the rows before it still show. Runs with no log at all are damage too."""
+        path, rows = self.root / "audit.jsonl", []
+        data = path.read_bytes() if path.exists() else b""
+        for line in data[: data.rfind(b"\n") + 1].split(b"\n"):
+            if line.strip():
+                try:
+                    row = json.loads(line)
+                    row["hash"], row["prev_hash"]
+                except (ValueError, TypeError, KeyError):
+                    return rows, False
+                rows.append(row)
+        if not rows:
+            return rows, not any((self.root / "runs").glob("run-*.json"))
+        return rows, self.verify_audit_chain()
 
     # runs
     def _run_path(self, run_id: str) -> Path:
@@ -627,8 +645,11 @@ def _check_decider(by: str, role: str, card: dict[str, Any], approving: bool) ->
         raise GateError("an agent cannot sign a decision")
     if approving and by == card.get("requested_by"):
         raise GateError("the requester cannot approve their own change")
+    if approving and UNKNOWN in (card.get("chosen_by") or []):
+        raise GateError("what this draft is made from changed after it was asked for, and I have no record of who "
+                        "changed it, so nobody can approve it. Start a new run")
     if approving and by in (card.get("chosen_by") or []):
-        raise GateError("you changed the choices this draft was made from, so you cannot approve it. Another admin "
+        raise GateError("you changed the choices or the sources this draft was made from, so you cannot approve it. Another admin "
                         "can. Or start a new run yourself, and let someone else approve that one")
     if role not in ROLES or not at_least(role, APPROVER_ROLE):
         raise GateError(f"approving a promotion needs the {APPROVER_ROLE} role")

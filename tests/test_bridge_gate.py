@@ -420,8 +420,8 @@ def test_two_admins_deciding_at_once_settle_one_decision(store):
     said = [c["decision"]["decision"] for c in store._lines("cards.jsonl") if c["card_id"] == card and c["decision"]]
     # One decision settles it. The one thing that may follow is a reject that takes back an
     # approval which is not live yet, so which of these happens depends on who came first.
-    assert said in (["reject"], ["approve"], ["approve", "reject"])
+    assert said in (["reject"], ["approve", "reject"])  # four of them reject, so an approval never stands
     retries = [r for r in store.audit_rows() if r["kind"] == "retry"]   # a second approve signs nothing
     assert list(out.values()).count("ok") == len(said) + len(retries)
-    assert store.run(rid)["state"] == ("approved" if said[-1] == "approve" else "drafted")
+    assert store.run(rid)["state"] == "drafted"
     assert store.verify_audit_chain()

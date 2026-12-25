@@ -54,6 +54,8 @@
 ["GET", "/workspaces/{name}/bridge/cards"],
 ["GET", "/workspaces/{name}/bridge/cards/{card_id}"],
 ["POST", "/workspaces/{name}/bridge/cards/{card_id}/decide"],
+["POST", "/workspaces/{name}/bridge/permits"],
+["GET", "/workspaces/{name}/bridge/audit"],
 ["POST", "/workspaces/{name}/bridge/runs"],
 ["GET", "/workspaces/{name}/boards"],
 ["DELETE", "/workspaces/{name}/boards/{slug}"],

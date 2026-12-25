@@ -439,6 +439,8 @@ def _policies(raw: Any) -> dict[str, Any]:
         _only(r, {"id", "effect", "principal", "action", "when"}, "policies.rules", {"effect", "action"})
         if r["effect"] not in ("permit", "forbid"):
             raise _bad("policies.rules: effect must be permit or forbid")
+        if any(not isinstance(r[k], str) for k in ("principal", "action") if k in r):
+            raise _bad("policies.rules: principal and action must be text")
     return pol
 
 

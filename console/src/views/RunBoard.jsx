@@ -42,22 +42,26 @@ function Permit({ ws, permit, onChanged }) {
     catch (e) { setErr(e); } finally { setBusy(false); }
   }
 
+  // A rule with a condition depends on the change, so the board cannot answer for all of them.
+  const perChange = permit.per_change.length > 0;
   return (
     <section aria-label={`permit for ${permit.layer}`}>
       <h3>May the agent put an approved {permit.layer} change live?</h3>
       <div className="row">
-        <span className={`badge ${permit.allowed ? "ok" : "hold"}`}>{permit.allowed ? "permitted" : "not permitted"}</span>
-        <span className="note">{permit.reason}</span>
-        {!ws.read_only && !permit.allowed && !permit.forbidden && (
+        <span className={`badge ${permit.allowed && !perChange ? "ok" : "hold"}`}>
+          {perChange ? "decided per change" : permit.allowed ? "permitted" : "not permitted"}</span>
+        <span className="note">{perChange ? `by ${permit.per_change.join(", ")}` : permit.reason}</span>
+        {!ws.read_only && !permit.allowed && !permit.forbidden && !perChange && (
           <button className="btn" disabled={busy} onClick={() => set(true)}>Permit it</button>)}
         {!ws.read_only && permit.given && (
           <button className="btn ghost" disabled={busy} onClick={() => set(false)}>Take the permit back</button>)}
       </div>
       <p className="note">
-        {permit.allowed ? "Each change still needs a second admin to approve its card."
+        {perChange ? "Your own policy has a rule with a condition. Each card says whether it applies."
+          : permit.allowed ? "Each change still needs a second admin to approve its card."
           : permit.forbidden ? "I cannot permit it from here."
             : "Until then nobody can approve a change. Each one still needs a second admin after that."}
-        {!permit.forbidden && <> The rule: <span className="mono">
+        {!permit.forbidden && !perChange && <> The rule: <span className="mono">
           {permit.rule.effect} {permit.rule.principal} {permit.rule.action}</span>.</>}
       </p>
       <Err e={err} />
@@ -89,8 +93,9 @@ function Card({ ws, card, onDecided }) {
       </p>
       {card.note && <p className="note">{card.note}</p>}
       {(card.chosen_by ?? []).length > 0 && (
-        <p className="note">The choices behind this draft changed after it was asked for, by{" "}
-          <span className="mono">{card.chosen_by.join(", ")}</span>. They cannot approve it.</p>)}
+        <p className="note">What this draft is made from changed after it was asked for. {card.chosen_by.includes("unknown")
+          ? "I have no record of who changed it, so nobody can approve it. Start a new run."
+          : <>These people changed it and cannot approve it: <span className="mono">{card.chosen_by.join(", ")}</span>.</>}</p>)}
 
       <h3>Scores</h3>
       <div className="scroll"><table>
