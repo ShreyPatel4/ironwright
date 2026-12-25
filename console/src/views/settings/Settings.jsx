@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api.js";
 import { Err } from "../../components.jsx";
+import { Loading } from "../onboarding/shared.jsx";
 import Members from "./Members.jsx";
 import Usage from "./Usage.jsx";
 import ModelKey from "./ModelKey.jsx";
@@ -39,7 +40,7 @@ export default function Settings({ onGone, onRotated, onSignedOut, setTab, tab }
       </>
     );
   }
-  if (!me) return <><h2>Settings</h2><Err e={err} /></>;
+  if (!me) return <><h2>Settings</h2>{err ? <Err e={err} /> : <Loading what="your org's settings" />}</>;
 
   const tabs = TABS.filter(([, , needed]) => RANK.indexOf(me.role) >= RANK.indexOf(needed));
   const key = tabs.find(([k]) => k === tab)?.[0] ?? tabs[0][0];
