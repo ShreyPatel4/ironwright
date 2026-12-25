@@ -105,7 +105,7 @@ def test_a_change_waits_on_the_card_and_a_second_admin_promotes_it(browser, host
     page.get_by_role("table", name="queue").get_by_role("button", name="Open card").click()
     page.get_by_role("region", name="approval card").get_by_role("button", name="Approve").click()
     page.get_by_text("is observed").wait_for()
-    assert page.get_by_text("Queue empty. Nothing is waiting.").is_visible()
+    page.get_by_text("Queue empty. Nothing is waiting.").wait_for()  # the board loads again after the decision
     policies = next(models.glob("*policies.sql")).read_text()
     assert "sha256" in policies
     page.context.close()
