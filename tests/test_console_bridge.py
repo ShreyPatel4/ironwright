@@ -109,3 +109,29 @@ def test_a_change_waits_on_the_card_and_a_second_admin_promotes_it(browser, host
     policies = next(models.glob("*policies.sql")).read_text()
     assert "sha256" in policies
     page.context.close()
+
+
+def test_an_approval_that_did_not_finish_can_be_tried_again_on_screen(browser, hosted, monkeypatch):  # noqa: F811
+    from ironwright.bridge import gate
+
+    owner = signup(hosted, "ann")
+    admin = admin_of(hosted, owner)
+    title = workspace(hosted, owner)
+    r = httpx.post(f"{hosted}/workspaces/{SLUG}/bridge/runs", headers=h(owner), json={}, timeout=60)
+    assert r.status_code == 201, r.text
+    page = open_console(browser, hosted, admin)
+    open_board(page, title)
+    page.get_by_role("table", name="queue").get_by_role("button", name="Open card").click()
+    card = page.get_by_role("region", name="approval card")
+    with monkeypatch.context() as m:
+        m.setattr(gate, "swap_models", lambda *a: (_ for _ in ()).throw(OSError(28, "full")))
+        card.get_by_role("button", name="Approve").click()
+        page.get_by_text("the promotion did not finish").wait_for()
+    row = page.get_by_role("table", name="queue")
+    assert "approved, not finished" in row.inner_text()
+    row.get_by_role("button", name="Open card").click()
+    assert card.get_by_role("button", name="Approve").count() == 0
+    assert card.get_by_role("button", name="Reject").count() == 1
+    card.get_by_role("button", name="Try again").click()
+    page.get_by_text("is observed").wait_for()
+    page.context.close()

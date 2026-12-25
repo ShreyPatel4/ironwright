@@ -286,7 +286,9 @@ class Supervisor:
                 if isinstance(value, Command) and app.get_state(cfg).next != ("approval",):
                     # The graph moved on after a decision and then failed or was refused. Go
                     # back to where it reads the store, which knows what was decided.
-                    app.update_state(cfg, {"refused": None}, as_node="settle")
+                    run = self.store.run(run_id)
+                    app.update_state(cfg, {"run_id": run_id, "requested_by": run["requested_by"],
+                                           "card_id": run["card_id"], "refused": None}, as_node="settle")
                     value = None
                 out = app.invoke(value, cfg)
             finally:

@@ -95,16 +95,17 @@ function Card({ ws, card, onDecided }) {
         <p aria-live="polite" className="note">
           {decided.decision === "approve" ? "Approved" : "Rejected"} by <span className="mono">{decided.by}</span>
           {decided.reason ? `: ${decided.reason}` : ""}
-          {unfinished && !ws.read_only && <>. It is not live yet.{" "}
+          {unfinished && !ws.read_only && <>. The promotion did not finish.{" "}
             <button className="btn" onClick={() => decide("approve")}>Try again</button></>}
         </p>
-      ) : !ws.read_only && (
+      ) : null}
+      {(!decided || unfinished) && !ws.read_only && (
         <div className="row">
           <label className="note" htmlFor="reject-reason">reason</label>
           <input id="reject-reason" onChange={(e) => setReason(e.target.value)}
                  placeholder="what the agent should change" style={{ minWidth: 260 }}
                  type="text" value={reason} />
-          <button className="btn" disabled={!card.passed} onClick={() => decide("approve")}>Approve</button>
+          {!decided && <button className="btn" disabled={!card.passed} onClick={() => decide("approve")}>Approve</button>}
           <button className="btn danger" disabled={!reason.trim()} onClick={() => decide("reject")}>Reject</button>
           {!card.passed && <span className="note">A stuck change cannot be approved. Reject it with a reason.</span>}
         </div>
@@ -195,7 +196,7 @@ export default function RunBoard({ ws }) {
               <tbody>
                 {board.queue.map((q) => (
                   <tr key={q.card_id}>
-                    <td className="mono">{q.card_id}</td><td>{q.unfinished ? "approved, not live" : q.kind}</td>
+                    <td className="mono">{q.card_id}</td><td>{q.unfinished ? "approved, not finished" : q.kind}</td>
                     <td className="mono">{q.tables.join(", ")}</td><td className="mono">{q.requested_by}</td>
                     <td><button className="btn ghost" onClick={() => open(q.card_id)}>Open card</button></td>
                   </tr>

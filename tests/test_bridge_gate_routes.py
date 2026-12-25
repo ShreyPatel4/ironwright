@@ -184,6 +184,87 @@ def test_a_promotion_that_fails_changes_nothing_and_can_be_tried_again(client, m
     assert decide(client, third, card).status_code == 422
 
 
+def test_a_disk_that_stays_full_leaves_the_old_models_whole(client, monkeypatch):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    silver = d / "models" / "silver"
+    (silver / "01_claims.sql").write_text((silver / "01_claims.sql").read_text() + "-- older\n")
+    before = digest(d / "models")
+    card = _card(client, owner, start_run(client, owner))
+    real, renames = Path.replace, []
+
+    def second_fails(self, target):
+        if self.parent.name == "new":
+            renames.append(self.name)
+            if len(renames) == 2:
+                raise OSError(28, "No space left on device")
+        return real(self, target)
+
+    write = Path.write_text
+
+    def no_space(self, *a, **k):
+        if self.suffix == ".sql" and renames:
+            raise OSError(28, "No space left on device")
+        return write(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "replace", second_fails)
+        m.setattr(Path, "write_text", no_space)
+        assert decide(client, admin, card).json()["run"]["state"] == "approved"
+    assert len(renames) == 2 and digest(d / "models") == before
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+
+
+def test_a_crash_after_the_change_went_live_can_be_finished(client, monkeypatch):
+    from ironwright.bridge import gate
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    real = gate.transition
+
+    def dies(store, run_id, to, *a, **k):
+        if to == gate.State.PROMOTED:
+            raise OSError("killed")
+        return real(store, run_id, to, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(gate, "transition", dies)
+        assert decide(client, admin, card).json()["run"]["state"] == "approved"
+    live = digest(d / "models")
+    r = decide(client, admin, card, "reject", "changed my mind")
+    assert r.status_code == 422 and "live already" in r.json()["detail"]
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+    assert digest(d / "models") == live and _queue(client, owner) == []
+    assert _rewrite(client, owner).json()["gated"] is True
+    rows = [x for x in gate.BridgeStore(d / "bridge").audit_rows() if x["kind"] == "promote"]
+    assert len(rows) == 1
+
+
+def test_an_approval_that_never_went_live_can_be_taken_back(client, monkeypatch):
+    from ironwright.bridge import gate
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    with monkeypatch.context() as m:
+        m.setattr(gate, "swap_models", lambda *a: (_ for _ in ()).throw(OSError(28, "full")))
+        assert decide(client, admin, card).json()["run"]["state"] == "approved"
+    assert _rewrite(client, owner, policies={"premium": "yearly_premium"}).json()["gated"] is False
+    assert "Reject it" in decide(client, admin, card).json()["detail"]
+    assert decide(client, admin, card, "reject").status_code == 422  # still needs a reason
+    again = decide(client, admin, card, "reject", "draft it on today's models").json()
+    assert again["run"]["state"] == "escalated"
+    assert [q["card_id"] for q in _queue(client, owner)] == [again["run"]["card_id"]]
+    assert decide(client, admin, card).status_code == 422  # the first card is over
+    assert decide(client, admin, _card(client, owner, again["run"])).json()["run"]["state"] == "observed"
+    assert "yearly_premium" in next((d / "models" / "silver").glob("*policies.sql")).read_text()
+    assert gate.BridgeStore(d / "bridge").verify_audit_chain()
+
+
 def test_a_crash_between_the_card_and_the_run_can_be_tried_again(client, monkeypatch):
     from ironwright.bridge import gate
 
@@ -286,6 +367,24 @@ def test_a_rename_in_the_map_step_does_not_hide_personal_data(client):
     assert set(card.json()["compliance"]["masked"]) == {"customers.born", "customers.handle", "customers.name"}
     for raw in ("1955-07", "@Example.com", "@example.com", "Person 5"):
         assert raw not in card.text
+
+
+def test_a_persons_name_is_hashed_and_a_products_name_is_not(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    people = "customer_no,name\n" + "".join(f"C{i},Person {i}\n" for i in range(12))
+    goods = "sku,name,city\n" + "".join(f"S{i},Kettle {i},Town {i}\n" for i in range(12))
+    up = client.post("/uploads", headers=bearer(owner), files=[
+        ("files", ("customers.csv", people.encode(), "text/csv")), ("files", ("products.csv", goods.encode(), "text/csv"))])
+    job = client.post(f"/uploads/{up.json()['id']}/profile", headers=bearer(owner))
+    Worker(JobStore()).run_once(job.json()["id"])
+    spec = client.get(f"/uploads/{up.json()['id']}/proposal", headers=bearer(owner)).json()["workspace"]
+    r = client.post("/workspaces", headers=bearer(owner), json={
+        "from_upload": up.json()["id"], "slug": SLUG, "spec": spec,
+        "silver": {"declined": [], "renames": {"customers": {"name": "city"}}}})
+    assert r.status_code == 201, r.text
+    card = client.get(f"{base()}/cards/{start_run(client, owner)['card_id']}", headers=bearer(owner))
+    assert card.json()["compliance"]["masked"] == ["customers.city"]
+    assert "Person 3" not in card.text and "Kettle 3" in card.text and "Town 3" in card.text
 
 
 def test_a_broken_workspace_file_is_a_422_and_records_nothing(client):

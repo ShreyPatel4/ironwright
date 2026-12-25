@@ -105,6 +105,7 @@ stateDiagram-v2
   Escalated --> Approved: human approves in the inbox
   Escalated --> Drafted: human rejects with a reason
   Approved --> Promoted: supervisor watches the deploy
+  Approved --> Drafted: it never went live, and a human takes the approval back
   Promoted --> Observed: drift, DQ and freshness monitors on
   Observed --> Drafted: drift or a broken contract reopens it
   Promoted --> [*]

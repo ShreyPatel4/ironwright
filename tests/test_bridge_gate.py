@@ -70,7 +70,7 @@ def test_every_arrow_in_the_contract_diagram_is_allowed_and_nothing_else():
     arrows = {(None, State.DRAFTED), (State.DRAFTED, State.STAGED), (State.STAGED, State.EVALUATED),
               (State.EVALUATED, State.DRAFTED), (State.EVALUATED, State.ESCALATED),
               (State.ESCALATED, State.APPROVED), (State.ESCALATED, State.DRAFTED),
-              (State.APPROVED, State.PROMOTED), (State.PROMOTED, State.OBSERVED),
+              (State.APPROVED, State.PROMOTED), (State.APPROVED, State.DRAFTED), (State.PROMOTED, State.OBSERVED),
               (State.OBSERVED, State.DRAFTED)}
     for a in [None, *State]:
         for b in State:

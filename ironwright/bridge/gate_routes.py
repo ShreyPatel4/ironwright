@@ -11,6 +11,7 @@ no sessions still cannot approve its own change.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -34,7 +35,7 @@ NO_CARD = "no such card"
 NO_PERMIT = ("this workspace's policy does not let the agent promote into {layer}, so I recorded nothing. "
              "The card still waits here. Permit action:bridge.promote.{layer} for {agent} first")
 GONE = "the person who asked for this change can no longer ask for one in your org, so it cannot be approved"
-TRY_AGAIN = "your approval is kept, and the change is not live yet. Open the card and try again"
+TRY_AGAIN = "your approval is kept, and the promotion did not finish. Open the card and try again"
 NOT_HERE = "the bridge runs on a workspace built from your own uploads"
 
 
@@ -97,8 +98,11 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int) ->
 
     # The Map step can rename a column. Its tag goes with it.
     pii = evaluate.pii_tags(bronze)
-    for renames in (saved["renames"] or {}).values():
-        pii.update({new: pii[old] for old, new in renames.items() if old in pii})
+    for source, renames in (saved["renames"] or {}).items():
+        for old, new in renames.items():
+            cls = gate.tag_of(pii, source, old)
+            if cls:
+                pii[f"{source}.{new}"] = cls
 
     def live() -> dict[str, str]:
         folder = d / "models" / "silver"
@@ -162,6 +166,8 @@ def post_decide(name: str, card_id: str, body: DecideBody, c: CtxDep) -> dict[st
     sup = _supervisor(c, name, store, run["sample_rows"])
     if body.decision == "approve":
         _could_promote(c, card, run, sup)
+    elif gate.unfinished(card, run) and gate.live_already(sup.live_models(run["layer"]), run["change"]["models"]):
+        raise HTTPException(422, "this change is live already. Try again, and I finish its record")
     try:
         rec = gate.decide(store, card_id, by=c.principal, role=c.role, decision=body.decision,
                           content_hash=body.content_hash, reason=body.reason)
@@ -190,8 +196,14 @@ def _resume(sup: supervisor.Supervisor, store: gate.BridgeStore, run_id: str) ->
     except Exception:  # noqa: BLE001
         log.exception("bridge: run %s did not finish after its decision", run_id)
         run = store.run(run_id)
+        why = {gate.State.APPROVED: TRY_AGAIN, gate.State.PROMOTED: None, gate.State.OBSERVED: None}
         return {"run_id": run_id, "state": run["state"], "card_id": run.get("card_id"), "interrupted": False,
-                "refused": TRY_AGAIN if run["state"] == gate.State.APPROVED else "the agent could not draft again"}
+                "refused": why.get(run["state"], "the agent could not draft again. Start a new run")}
+
+
+def layer_lock(folder: Path):
+    """Held while something other than the gate decides whether it may write a live model."""
+    return gate.BridgeStore(folder / "bridge").locked() if (folder / "bridge").is_dir() else nullcontext()
 
 
 def has_promoted(folder: Path, layer: str) -> bool:

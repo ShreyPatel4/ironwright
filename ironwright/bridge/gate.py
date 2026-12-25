@@ -10,6 +10,7 @@ stateDiagram-v2
   Escalated --> Approved: human approves in the inbox
   Escalated --> Drafted: human rejects with a reason
   Approved --> Promoted: supervisor watches the deploy
+  Approved --> Drafted: it never went live, and a human takes the approval back
   Promoted --> Observed: monitors on
   Observed --> Drafted: drift or a broken contract reopens it
 ```
@@ -33,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -86,7 +88,7 @@ TRANSITIONS: dict[State | None, frozenset[State]] = {
     State.STAGED: frozenset({State.EVALUATED}),
     State.EVALUATED: frozenset({State.DRAFTED, State.ESCALATED}),
     State.ESCALATED: frozenset({State.APPROVED, State.DRAFTED}),
-    State.APPROVED: frozenset({State.PROMOTED}),
+    State.APPROVED: frozenset({State.PROMOTED, State.DRAFTED}),
     State.PROMOTED: frozenset({State.OBSERVED}),
     State.OBSERVED: frozenset({State.DRAFTED}),
 }
@@ -395,6 +397,11 @@ def retry(store: BridgeStore, run_id: str, actor: str) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- the sandbox
 
+def tag_of(pii: dict[str, str], table: str, column: str) -> str | None:
+    """A tag is by column name, or by `table.column` when only that table makes it personal."""
+    return pii.get(f"{table}.{column}") or pii.get(column)
+
+
 class Staged:
     """A change run in its own in-memory catalog. Close it when the evaluator is done."""
 
@@ -417,10 +424,11 @@ class Staged:
     def raw_pii(self, pii: dict[str, str]) -> dict[str, str]:
         """{value: class} for every value of a PII-tagged column in the bronze sample."""
         out: dict[str, str] = {}
-        for t in self.bronze.values():
+        for table, t in self.bronze.items():
             for name in t.column_names:
-                if name in pii:
-                    out.update({str(v): pii[name] for v in t.column(name).to_pylist() if v is not None})
+                cls = tag_of(pii, table, name)
+                if cls:
+                    out.update({str(v): cls for v in t.column(name).to_pylist() if v is not None})
         return out
 
     def pii_columns(self, table: str, pii: dict[str, str]) -> dict[str, str]:
@@ -431,8 +439,8 @@ class Staged:
         out: dict[str, str] = {}
         for col in self.tables.get(table, {}).get("columns", []):
             name = col["name"]
-            if name in pii:
-                out[name] = pii[name]
+            if tag_of(pii, table, name):
+                out[name] = tag_of(pii, table, name)
                 continue
             hit = next((raw[str(r[name])] for r in rows if r.get(name) is not None and str(r[name]) in raw), None)
             if hit:
@@ -444,7 +452,7 @@ class Staged:
         to a human inbox, so it must not leak what the change was meant to protect."""
         def mask(row: dict[str, Any], cols: dict[str, str] | set[str]) -> dict[str, Any]:
             return {k: ("[masked]" if k in cols and v is not None else _plain(v)) for k, v in row.items()}
-        before = {name: [mask(r, pii) for r in t.slice(0, n).to_pylist()] for name, t in sorted(self.bronze.items())}
+        before = {name: [mask(r, {c for c in t.column_names if tag_of(pii, name, c)}) for r in t.slice(0, n).to_pylist()] for name, t in sorted(self.bronze.items())}
         after = {t: [mask(r, self.pii_columns(t, pii)) for r in self.rows(t, n)] for t in sorted(self.tables)}
         return {"before": before, "after": after}
 
@@ -619,6 +627,10 @@ def _check_decider(by: str, role: str, card: dict[str, Any], approving: bool) ->
         raise GateError(f"approving a promotion needs the {APPROVER_ROLE} role")
 
 
+def live_already(live: dict[str, str], models: dict[str, str]) -> bool:
+    return all(live.get(n) == sql for n, sql in models.items())
+
+
 def unfinished(card: dict[str, Any], run: dict[str, Any]) -> bool:
     """Approved by a person, and not live yet."""
     return ((card.get("decision") or {}).get("decision") == "approve" and run.get("card_id") == card["card_id"]
@@ -654,12 +666,13 @@ def _decide(store: BridgeStore, card_id: str, by: str, role: str, decision: str,
                        approved_by=card["decision"]["by"])
         store.audit(kind="retry", run_id=run["run_id"], actor=by, status="retry", card_id=card_id)
         return card["decision"]
-    if card.get("decision") is not None:
+    # An approval that never went live can be taken back, or its card would wait for ever.
+    if card.get("decision") is not None and not (unfinished(card, run) and decision == "reject"):
         raise GateError("this card is already decided")
     _check_decider(by, role, card, approving=decision == "approve")
     if not (content_hash == card["content_hash"] == run["content_hash"]):
         raise GateError("the hash you signed is not the change on this card")
-    if run["state"] != State.ESCALATED or run.get("card_id") != card_id:
+    if run["state"] not in (State.ESCALATED, State.APPROVED) or run.get("card_id") != card_id:
         raise GateError("this card is not the one waiting on this run")
     ev = run.get("evaluation") or {}
     if decision == "approve" and not (ev.get("passed") and ev.get("content_hash") == content_hash):
@@ -691,31 +704,34 @@ def _file_writer(live_dir: Path) -> Callable[[str, dict[str, str]], None]:
 
 def swap_models(folder: Path, files: dict[str, str]) -> None:
     """All of these models or none. A table's old file goes even when its number changed, or
-    both would build it and the last one would win."""
+    both would build it and the last one would win.
+
+    Everything that needs disk space happens in a folder beside the models. After that there
+    are only renames, forward or back, so a full disk cannot stop it halfway."""
     tables = {model_table(n) for n in files}
-    old = {p.name: p.read_text() for p in folder.glob("*.sql") if p.name in files or model_table(p.name) in tables}
-
-    def put(name: str, sql: str) -> None:
-        tmp = folder / f".{name}.tmp"
-        try:
-            tmp.write_text(sql)
-            os.chmod(tmp, 0o600)
-            tmp.replace(folder / name)
-        finally:
-            tmp.unlink(missing_ok=True)
-
+    side = folder.parent.parent / ".partial" / "models"  # durable state leaves a .partial folder out
+    shutil.rmtree(side, ignore_errors=True)  # a killed swap leaves one
+    new, kept = private_dir(side / "new"), private_dir(side / "old")
+    old = [p.name for p in folder.glob("*.sql") if p.name in files or model_table(p.name) in tables]
     try:
         for name, sql in files.items():
-            put(name, sql)
-        for name in set(old) - set(files):
-            (folder / name).unlink()
-    except BaseException:
-        for name in set(files) - set(old):
-            (folder / name).unlink(missing_ok=True)
-        for name, sql in old.items():
-            if not (folder / name).exists() or (folder / name).read_text() != sql:
-                put(name, sql)
-        raise
+            (new / name).write_text(sql)
+            os.chmod(new / name, 0o600)
+        for name in old:
+            os.link(folder / name, kept / name)
+        try:
+            for name in files:
+                (new / name).replace(folder / name)
+            for name in set(old) - set(files):
+                (folder / name).unlink()
+        except BaseException:
+            for name in set(files) - set(old):
+                (folder / name).unlink(missing_ok=True)
+            for name in old:
+                (kept / name).replace(folder / name)
+            raise
+    finally:
+        shutil.rmtree(side, ignore_errors=True)
 
 
 def promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: Path | None = None,
@@ -749,6 +765,8 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
         prior = store.idempotent(key)
         if prior:
             sp.event("idempotent_replay", key=key)
+            if run["state"] == State.APPROVED:  # it died after the change went live, before the run said so
+                transition(store, run_id, State.PROMOTED, actor=actor, approved_by=prior["approved_by"])
             return {**prior, "replayed": True}
         # 2. policy, before anything about the change is read
         steps.append("policy")

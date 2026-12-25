@@ -55,7 +55,7 @@ def _tag(name: str) -> str | None:
 
 
 def pii_tags(source: dict[str, Any], sensitive: list[str] | None = None) -> dict[str, str]:
-    """{column: class}. `source` is either bronze tables by name, or a profile from the
+    """{column: class}, or {table.column: class} where only that table makes it personal. `source` is either bronze tables by name, or a profile from the
     profiler ({files: [{columns: [...]}]}). A profile column that carries its own `pii` tag
     keeps it. An ontology's `sensitive` list tags its names as well."""
     tags: dict[str, str] = {}
@@ -68,7 +68,9 @@ def pii_tags(source: dict[str, Any], sensitive: list[str] | None = None) -> dict
     else:
         for table, t in source.items():
             for name in t.column_names:
-                cls = _tag(name) or ("person_name" if name.lower() == "name" and _PEOPLE.search(table.lower()) else None)
+                cls = _tag(name)
+                if name.lower() == "name" and _PEOPLE.search(table.lower()):
+                    tags[f"{table}.{name}"] = "person_name"
                 if cls is None and pa.types.is_string(t.schema.field(name).type):
                     vals = [v for v in t.column(name).slice(0, 50).to_pylist() if v]
                     if vals and sum(bool(_EMAIL_VALUE.match(str(v).strip())) for v in vals) / len(vals) >= 0.8:
