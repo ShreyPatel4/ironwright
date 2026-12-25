@@ -139,15 +139,13 @@ def list_versions(name: str, source: str, c: CtxDep) -> dict[str, Any]:
 
 @router.post("/workspaces/{name}/sources/{source}/versions", status_code=201)
 def add_version(name: str, source: str, body: VersionBody, c: CtxDep) -> dict[str, Any]:
-    with _answers():
-        silver_draft.touch(c.org_id, name, c.principal)
+    with _answers(), silver_draft.changing_sources(c.org_id, name, c.principal):
         return wt.add_source_version(c.org_id, name, source, body.upload, c.principal)
 
 
 @router.post("/workspaces/{name}/sources/{source}/spec")
 def update_spec(name: str, source: str, body: SpecBody, c: CtxDep) -> dict[str, Any]:
-    with _answers():
-        silver_draft.touch(c.org_id, name, c.principal)
+    with _answers(), silver_draft.changing_sources(c.org_id, name, c.principal):
         return wt.update_source_spec(c.org_id, name, source, columns=body.columns, layout=body.layout)
 
 
@@ -156,8 +154,7 @@ def add_sources(name: str, body: AddSourcesBody, c: CtxDep) -> dict[str, Any]:
     journey_routes._require_upload(c.org_id, body.from_upload)
     if not journey_routes._inside_upload({"sources": body.sources}, body.from_upload):
         raise HTTPException(422, "every source has to come from the upload named in from_upload")
-    with _answers():
-        silver_draft.touch(c.org_id, name, c.principal)
+    with _answers(), silver_draft.changing_sources(c.org_id, name, c.principal):
         return {"sources": wt.add_sources(c.org_id, name, body.sources, models=body.models, created_by=c.principal)}
 
 

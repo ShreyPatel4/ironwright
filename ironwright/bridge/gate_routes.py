@@ -95,8 +95,7 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
         raise HTTPException(422, NOT_HERE)
     try:
         pack = wt.load_workspace(c.org_id, name)
-        raw = wt._spec_of(d)  # before the kept draft, so a new source always comes with its author
-        saved = sd.read_saved(c.org_id, name)
+        raw, saved = sd.drafted_from(c.org_id, name)
         if saved is None:
             raise HTTPException(422, "this workspace has no silver draft yet: queue a silver_draft job first")
         spec = wt._normalize(c.org_id, raw, wt._read_models(d))
@@ -105,7 +104,7 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
     except (sd.DraftError, IngestError, wt.WorkspaceError) as e:
         raise HTTPException(422, str(e)) from e
 
-    made_from = sd.fingerprint(raw, saved)
+    made_from = sd.fingerprint(raw.get("sources"), saved)
     # The Map step can rename a column. Its tag goes with it.
     pii = evaluate.pii_tags(bronze)
     for source, renames in (saved["renames"] or {}).items():
@@ -132,8 +131,9 @@ def _chose_since(saved: dict[str, Any], made_from: str, run: dict[str, Any] | No
     if run is None or asked.get("inputs") == made_from:
         return []
     since = asked.get("choices")
-    who = [] if since is None else [w for w, rev in (saved.get("chose") or {}).items() if rev > since]
-    return who or [gate.UNKNOWN]
+    if since is None or saved.get("inputs") != made_from:
+        return [gate.UNKNOWN]
+    return [w for w, rev in (saved.get("chose") or {}).items() if rev > since] or [gate.UNKNOWN]
 
 
 @router.get("/workspaces/{name}/bridge/board")

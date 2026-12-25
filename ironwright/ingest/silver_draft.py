@@ -28,7 +28,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -503,34 +504,70 @@ def _saving(org_id: str, slug: str):
 
 def _save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str],
           renames: dict[str, dict[str, str]], by: str) -> dict[str, Any]:
-    """`rev` counts changes to what a draft is made from, and `chose` has each person's last
-    one. The gate asks them who shaped a draft after its run began."""
     record = {"draft": made, "declined": sorted(set(declined)), "renames": renames}
-    was = read_saved(org_id, slug) or {}
-    rev, chose = was.get("rev", 0), dict(was.get("chose") or {})
-    if by and was and any(was.get(k) != record[k] for k in record):
+    was = read_saved(org_id, slug)
+    return _record(org_id, slug, record, was, sources_of(org_id, slug), by)
+
+
+def _record(org_id: str, slug: str, record: dict[str, Any], was: dict[str, Any] | None, sources_before: Any,
+            by: str) -> dict[str, Any]:
+    """Keep the draft with who shaped it. `rev` counts changes to anything a draft is made from,
+    `chose` has each person's last one, and `inputs` is the state those names account for. If
+    the state before this change is not the one last kept, somebody changed it unseen."""
+    from ..bridge.gate import UNKNOWN
+    rev, chose = (was or {}).get("rev", 0), dict((was or {}).get("chose") or {})
+
+    def add(who: str) -> None:
+        nonlocal rev
         rev += 1
-        chose[by] = rev
-    record.update(rev=rev, chose=chose)
+        chose[who] = rev
+    now = fingerprint(sources_of(org_id, slug), record)
+    if was:
+        before = fingerprint(sources_before, was)
+        if was.get("inputs") not in (None, before):
+            add(UNKNOWN)
+        if now != before:
+            add(_person(org_id, by) or UNKNOWN)
+    record = {**record, "rev": rev, "chose": chose, "inputs": now}
     wt._replace(_saved_path(org_id, slug), json.dumps(record, indent=1, sort_keys=True))
     return record
 
 
-def touch(org_id: str, slug: str, by: str) -> None:
-    """Someone is about to change a source, which a silver draft is also made from. Call it
-    before the change: a reader that sees the new source then sees the name as well."""
+def _person(org_id: str, by: str) -> str | None:
+    """A token acts for whoever made it, and that person may not approve their own work."""
+    from ..security import tokens
+    if not by.startswith(tokens.SERVICE):
+        return by
+    made = tokens.behind(org_id, by)
+    return made[0] if made else None
+
+
+def sources_of(org_id: str, slug: str) -> Any:
+    return wt._spec_of(wt._existing(org_id, slug)).get("sources")
+
+
+@contextmanager
+def changing_sources(org_id: str, slug: str, by: str) -> Iterator[None]:
+    """Hold this around a change to a source, which a silver draft is also made from. Nobody
+    reads the new source without the name on it, and a refused change names nobody."""
     if read_saved(org_id, slug) is None:
+        yield
         return
     with _saving(org_id, slug):
-        saved = read_saved(org_id, slug)
-        saved["rev"] = saved.get("rev", 0) + 1
-        saved["chose"] = {**(saved.get("chose") or {}), by: saved["rev"]}
-        wt._replace(_saved_path(org_id, slug), json.dumps(saved, indent=1, sort_keys=True))
+        was, before = read_saved(org_id, slug), sources_of(org_id, slug)
+        yield
+        _record(org_id, slug, {k: was[k] for k in ("draft", "declined", "renames")}, was, before, by)
 
 
-def fingerprint(spec: dict[str, Any], saved: dict[str, Any]) -> str:
+def drafted_from(org_id: str, slug: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The spec and the kept draft as they stood at one moment."""
+    with _saving(org_id, slug):
+        return wt._spec_of(wt._existing(org_id, slug)), read_saved(org_id, slug)
+
+
+def fingerprint(sources: Any, saved: dict[str, Any]) -> str:
     """Everything a silver model is made from: the sources, the kept draft and the choices."""
-    body = [spec.get("sources"), saved["draft"], saved["declined"], saved["renames"]]
+    body = [sources, saved["draft"], saved["declined"], saved["renames"]]
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -541,6 +578,8 @@ def read_saved(org_id: str, slug: str) -> dict[str, Any] | None:
         return json.loads(wt._read_small(path, DRAFT_FILE))
     except FileNotFoundError:
         return None
+    except json.JSONDecodeError as e:
+        raise wt.WorkspaceError(f"{DRAFT_FILE}: not valid json") from e
 
 
 def _write_models(d: Path, files: dict[str, str]) -> None:
