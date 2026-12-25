@@ -518,15 +518,21 @@ def _write_models(d: Path, files: dict[str, str]) -> None:
 
 
 def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str, dict[str, str]]) -> dict[str, Any]:
-    """Regenerate: the kept draft with these choices becomes models/silver. Reads no rows."""
+    """Regenerate: the kept draft with these choices becomes models/silver. Reads no rows.
+
+    Once a person approved the live silver models at the gate, this keeps the choices and
+    writes no model. The next bridge run drafts from them, and a person approves that."""
+    from ..bridge.gate_routes import has_promoted
     saved = read_saved(org_id, slug)
     if saved is None:
         raise DraftError("this workspace has no silver draft yet: queue a silver_draft job first")
     d = wt._existing(org_id, slug)
     spec = wt._normalize(org_id, wt._spec_of(d), wt._read_models(d))
     files = models(saved["draft"], spec, declined, renames)
-    _write_models(d, files)
-    return {**save(org_id, slug, saved["draft"], declined, renames), "models": files}
+    gated = has_promoted(d, "silver")
+    if not gated:
+        _write_models(d, files)
+    return {**save(org_id, slug, saved["draft"], declined, renames), "models": files, "gated": gated}
 
 
 def redraft(org_id: str, slug: str, log: Callable[[str], Any]) -> dict[str, int]:

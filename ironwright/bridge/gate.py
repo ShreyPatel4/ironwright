@@ -226,8 +226,7 @@ class BridgeStore:
             prev = rows[-1]["hash"] if rows else "genesis"
             row = {**rec, "seq": len(rows) + 1, "ts": round(time.time(), 6), "prev_hash": prev}
             row["hash"] = hashlib.sha256((prev + _j(row)).encode()).hexdigest()
-            with open(path, "a") as f:
-                f.write(_j(row) + "\n")
+            self._append(path.name, row)
             return row
 
     def audit_rows(self) -> list[dict[str, Any]]:
@@ -266,8 +265,7 @@ class BridgeStore:
 
     # cards
     def append_card(self, rec: dict[str, Any]) -> None:
-        with open(self.root / "cards.jsonl", "a") as f:
-            f.write(_j(rec) + "\n")
+        self._append("cards.jsonl", rec)
 
     def card(self, card_id: str) -> dict[str, Any]:
         if not isinstance(card_id, str) or not _CARD_ID.fullmatch(card_id):
@@ -285,8 +283,7 @@ class BridgeStore:
 
     # outbox and idempotency
     def append_outbox(self, rec: dict[str, Any]) -> None:
-        with open(self.root / "outbox.jsonl", "a") as f:
-            f.write(_j(rec) + "\n")
+        self._append("outbox.jsonl", rec)
 
     def outbox(self) -> list[dict[str, Any]]:
         return self._lines("outbox.jsonl")
@@ -295,14 +292,23 @@ class BridgeStore:
         return next((r["result"] for r in self._lines("idempotency.jsonl") if r["key"] == key), None)
 
     def remember(self, key: str, result: dict[str, Any]) -> None:
-        with open(self.root / "idempotency.jsonl", "a") as f:
-            f.write(_j({"key": key, "result": result}) + "\n")
+        self._append("idempotency.jsonl", {"key": key, "result": result})
+
+    # A line counts once its newline is written. A process killed halfway leaves a torn tail:
+    # readers skip it, and the next writer cuts it off before it adds its own line.
+    def _append(self, name: str, rec: dict[str, Any]) -> None:
+        with self.locked(), open(self.root / name, "ab+") as f:
+            f.seek(0)
+            whole = f.read().rfind(b"\n") + 1
+            f.truncate(whole)
+            f.write((_j(rec) + "\n").encode())
 
     def _lines(self, name: str) -> list[dict[str, Any]]:
         path = self.root / name
         if not path.exists():
             return []
-        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        data = path.read_bytes()
+        return [json.loads(line) for line in data[: data.rfind(b"\n") + 1].split(b"\n") if line.strip()]
 
 
 # ---------------------------------------------------------------- transitions
@@ -513,15 +519,39 @@ def stage(change: Change | dict[str, Any], bronze: dict[str, pa.Table], run_id: 
 
 # ---------------------------------------------------------------- the card
 
+def _live_for(live: dict[str, str], name: str) -> tuple[str, str]:
+    """The live file that builds this file's table. Its number can differ: a redraft renumbers."""
+    if name in live:
+        return name, live[name]
+    old = next((n for n in sorted(live) if model_table(n) == model_table(name)), None)
+    return (old, live[old]) if old else (name, "")
+
+
 def _diff(live: dict[str, str], models: dict[str, str]) -> dict[str, str]:
     out = {}
     for name in sorted(models):
-        old = live.get(name, "")
+        was, old = _live_for(live, name)
         if old == models[name]:
             continue
         out[name] = "".join(difflib.unified_diff(old.splitlines(True), models[name].splitlines(True),
-                                                 fromfile=f"live/{name}", tofile=f"staged/{name}"))
+                                                 fromfile=f"live/{was}", tofile=f"staged/{name}"))
     return out
+
+
+def _base(live: dict[str, str], models: dict[str, str]) -> dict[str, str]:
+    """What each table of this change replaces, by hash. The card carries it."""
+    return {model_table(n): hashlib.sha256(_live_for(live, n)[1].encode()).hexdigest() for n in models}
+
+
+STALE = "the live models changed after this card was made. Reject it with a reason, and the agent drafts again"
+
+
+def moved(card: dict[str, Any], live: dict[str, str], models: dict[str, str]) -> bool:
+    """Would this change overwrite something nobody saw on the card? A table that already
+    holds the change itself does not count, so a promotion that died halfway can finish."""
+    was, now = card.get("base") or {}, _base(live, models)
+    new = {model_table(n): hashlib.sha256(sql.encode()).hexdigest() for n, sql in models.items()}
+    return any(now[t] not in (was.get(t), new[t]) for t in now)
 
 
 def package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[str, Any],
@@ -552,6 +582,7 @@ def _package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[
             "layer": run["layer"], "agent": run["agent"], "requested_by": run["requested_by"],
             "content_hash": run["content_hash"], "tables": run["tables"],
             "diff": _diff(live_models, change["models"]),
+            "base": _base(live_models, change["models"]),
             "samples": staged.samples(pii),
             "staged": {"schema": staged.schema, "inputs": staged.inputs, "tables": staged.tables,
                        "errors": staged.errors},
@@ -588,6 +619,20 @@ def _check_decider(by: str, role: str, card: dict[str, Any], approving: bool) ->
         raise GateError(f"approving a promotion needs the {APPROVER_ROLE} role")
 
 
+def unfinished(card: dict[str, Any], run: dict[str, Any]) -> bool:
+    """Approved by a person, and not live yet."""
+    return ((card.get("decision") or {}).get("decision") == "approve" and run.get("card_id") == card["card_id"]
+            and run["state"] in (State.ESCALATED, State.APPROVED))
+
+
+def permit(run: dict[str, Any], policy: dict[str, Any], actor: str | None = None) -> Any:
+    """What the workspace's policy says about promoting this run. Deny is the default."""
+    actor = actor or run["agent"]
+    return PolicyEngine(policy or {}).authorize(
+        actor, f"action:bridge.promote.{run['layer']}",
+        {"principal": actor, "layer": run["layer"], "tables": run["tables"], "now": _now()})
+
+
 def decide(store: BridgeStore, card_id: str, by: str, role: str, decision: str, content_hash: str,
            reason: str = "") -> dict[str, Any]:
     with store.locked():
@@ -599,9 +644,18 @@ def _decide(store: BridgeStore, card_id: str, by: str, role: str, decision: str,
     if decision not in ("approve", "reject"):
         raise GateError("decision must be approve or reject")
     card = store.card(card_id)
+    run = store.run(card["run_id"])
+    if unfinished(card, run) and decision == "approve" and content_hash == card["content_hash"]:
+        # Approved already, and the promotion did not finish. This wakes it and signs nothing:
+        # the first approval stands. The second person must still be one who could approve.
+        _check_decider(by, role, card, approving=True)
+        if run["state"] == State.ESCALATED:  # it died between the card and the transition
+            transition(store, run["run_id"], State.APPROVED, actor=card["decision"]["by"], card_id=card_id,
+                       approved_by=card["decision"]["by"])
+        store.audit(kind="retry", run_id=run["run_id"], actor=by, status="retry", card_id=card_id)
+        return card["decision"]
     if card.get("decision") is not None:
         raise GateError("this card is already decided")
-    run = store.run(card["run_id"])
     _check_decider(by, role, card, approving=decision == "approve")
     if not (content_hash == card["content_hash"] == run["content_hash"]):
         raise GateError("the hash you signed is not the change on this card")
@@ -631,23 +685,49 @@ def _decide(store: BridgeStore, card_id: str, by: str, role: str, decision: str,
 def _file_writer(live_dir: Path) -> Callable[[str, dict[str, str]], None]:
     def write(layer: str, files: dict[str, str]) -> None:
         folder = private_dir(Path(live_dir) / layer)
-        for name, sql in files.items():
-            tmp = folder / f".{name}.tmp"
-            tmp.write_text(sql)
-            tmp.replace(folder / name)
+        swap_models(folder, files)
     return write
+
+
+def swap_models(folder: Path, files: dict[str, str]) -> None:
+    """All of these models or none. A table's old file goes even when its number changed, or
+    both would build it and the last one would win."""
+    tables = {model_table(n) for n in files}
+    old = {p.name: p.read_text() for p in folder.glob("*.sql") if p.name in files or model_table(p.name) in tables}
+
+    def put(name: str, sql: str) -> None:
+        tmp = folder / f".{name}.tmp"
+        try:
+            tmp.write_text(sql)
+            os.chmod(tmp, 0o600)
+            tmp.replace(folder / name)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    try:
+        for name, sql in files.items():
+            put(name, sql)
+        for name in set(old) - set(files):
+            (folder / name).unlink()
+    except BaseException:
+        for name in set(files) - set(old):
+            (folder / name).unlink(missing_ok=True)
+        for name, sql in old.items():
+            if not (folder / name).exists() or (folder / name).read_text() != sql:
+                put(name, sql)
+        raise
 
 
 def promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: Path | None = None,
             writer: Callable[[str, dict[str, str]], None] | None = None,
-            actor: str | None = None) -> dict[str, Any]:
+            actor: str | None = None, live: Callable[[str], dict[str, str]] | None = None) -> dict[str, Any]:
     with store.locked():
-        return _promote(store, run_id=run_id, policy=policy, live_dir=live_dir, writer=writer, actor=actor)
+        return _promote(store, run_id=run_id, policy=policy, live_dir=live_dir, writer=writer, actor=actor, live=live)
 
 
 def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: Path | None = None,
             writer: Callable[[str, dict[str, str]], None] | None = None,
-            actor: str | None = None) -> dict[str, Any]:
+            actor: str | None = None, live: Callable[[str], dict[str, str]] | None = None) -> dict[str, Any]:
     """The sub-agent applies the approved change. Nothing here trusts the run record alone:
     the approval and the hash are checked again from the card store."""
     if writer is None:
@@ -672,9 +752,7 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
             return {**prior, "replayed": True}
         # 2. policy, before anything about the change is read
         steps.append("policy")
-        decision = PolicyEngine(policy or {}).authorize(
-            actor, f"action:bridge.promote.{run['layer']}",
-            {"principal": actor, "layer": run["layer"], "tables": run["tables"], "now": _now()})
+        decision = permit(run, policy, actor)
         if not decision.allowed:
             sp.event("policy.denied", rule=decision.reason)
             store.audit(kind="promote", run_id=run_id, actor=actor, status="denied", step="policy",
@@ -712,6 +790,8 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
             refuse("approval", str(e))
         if not (d.get("content_hash") == card["content_hash"] == change.content_hash()):
             refuse("approval", "the approval signed another hash")
+        if live is not None and moved(card, live(change.layer), change.models):
+            refuse("approval", STALE)  # the person approved a diff against models that are gone
         # 6. edits
         steps.append("edits")
         writer(change.layer, dict(change.models))

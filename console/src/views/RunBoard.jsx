@@ -34,6 +34,7 @@ function Card({ ws, card, onDecided }) {
   const [reason, setReason] = useState("");
   const [err, setErr] = useState(null);
   const decided = card.decision;
+  const unfinished = card.unfinished;
 
   async function decide(decision) {
     setErr(null);
@@ -81,7 +82,8 @@ function Card({ ws, card, onDecided }) {
         Object.entries(card.diff).map(([f, d]) => <pre className="mono" key={f}>{d}</pre>)}
 
       <h3>Before and after, on the sample</h3>
-      <p className="note">Columns tagged as personal data show as [masked] here, whatever the change does.</p>
+      <p className="note">Columns I tagged as personal data show as [masked] here, whatever the change does. I tag by
+        name and by value, so read the other columns before you approve.</p>
       <Samples title="before" tables={card.samples.before} />
       <Samples title="after" tables={card.samples.after} />
 
@@ -93,6 +95,8 @@ function Card({ ws, card, onDecided }) {
         <p aria-live="polite" className="note">
           {decided.decision === "approve" ? "Approved" : "Rejected"} by <span className="mono">{decided.by}</span>
           {decided.reason ? `: ${decided.reason}` : ""}
+          {unfinished && !ws.read_only && <>. It is not live yet.{" "}
+            <button className="btn" onClick={() => decide("approve")}>Try again</button></>}
         </p>
       ) : !ws.read_only && (
         <div className="row">
@@ -151,7 +155,7 @@ export default function RunBoard({ ws }) {
       <h2>Run board</h2>
       <p className="sub">Agents draft pipeline changes. I stage each one on a sample in a sandbox, score it
         with fixed gates, and send it back to the agent when it falls short, up to three times. Every change
-        that passes, or gets stuck, comes here as one card. Nothing reaches a live model until a human who did
+        that passes, or gets stuck, comes here as one card. No run reaches a live model until a person who did
         not ask for it approves.</p>
       <Err e={err} />
       <ReadOnlyNote ws={ws} />
@@ -191,7 +195,7 @@ export default function RunBoard({ ws }) {
               <tbody>
                 {board.queue.map((q) => (
                   <tr key={q.card_id}>
-                    <td className="mono">{q.card_id}</td><td>{q.kind}</td>
+                    <td className="mono">{q.card_id}</td><td>{q.unfinished ? "approved, not live" : q.kind}</td>
                     <td className="mono">{q.tables.join(", ")}</td><td className="mono">{q.requested_by}</td>
                     <td><button className="btn ghost" onClick={() => open(q.card_id)}>Open card</button></td>
                   </tr>

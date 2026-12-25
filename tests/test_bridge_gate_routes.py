@@ -127,17 +127,196 @@ def test_a_silver_run_promotes_only_after_a_second_admin_approves(client):
     assert client.get(f"{base()}/board", headers=bearer(owner)).json()["queue"] == []
 
 
-def test_without_a_permit_an_approved_promotion_is_denied(client):
+def _card(c, who, out):
+    return c.get(f"{base()}/cards/{out['card_id']}", headers=bearer(who)).json()
+
+
+def _queue(c, who):
+    return c.get(f"{base()}/board", headers=bearer(who)).json()["queue"]
+
+
+def test_without_a_permit_the_approval_is_not_spent(client):
+    """It used to be recorded and then denied, and the run could never be approved again."""
     owner = signup(client, "ann@example.com", "Org Ann")
     admin = join_as(client, owner, "bo", "admin")
     d = workspace(client, owner, permit=False)
     before = digest(d / "models")
-    out = start_run(client, owner)
-    card = client.get(f"{base()}/cards/{out['card_id']}", headers=bearer(owner)).json()
-    done = decide(client, admin, card).json()
-    assert done["run"]["state"] == "approved"
-    assert "policy denied" in done["run"]["refused"]
+    card = _card(client, owner, start_run(client, owner))
+    r = decide(client, admin, card)
+    assert r.status_code == 422 and "bridge.promote.silver" in r.json()["detail"]
     assert digest(d / "models") == before
+    assert [q["card_id"] for q in _queue(client, owner)] == [card["card_id"]]
+    (d / "policies.yaml").write_text(yaml.safe_dump(PERMIT))
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+
+
+def test_a_promotion_that_fails_changes_nothing_and_can_be_tried_again(client, monkeypatch):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    third = join_as(client, owner, "di", "admin")
+    member = join_as(client, owner, "cy", "member")
+    d = workspace(client, owner)
+    before = digest(d / "models")
+    card = _card(client, owner, start_run(client, owner))
+    real, puts = Path.replace, []
+
+    def full(self, target):
+        if Path(target).parent.name == "silver":
+            puts.append(target)
+            if len(puts) == 2:
+                raise OSError(28, "No space left on device")
+        return real(self, target)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "replace", full)
+        r = decide(client, admin, card)
+    assert len(puts) >= 2
+    assert r.status_code == 200 and r.json()["run"]["state"] == "approved", r.text
+    assert "try again" in r.json()["run"]["refused"]
+    assert digest(d / "models") == before, "half a change went live"
+    assert _queue(client, owner)[0]["unfinished"] is True and _card(client, owner, card)["unfinished"] is True
+
+    assert decide(client, member, card).status_code == 403
+    assert decide(client, owner, card).status_code == 422  # the requester cannot finish it either
+    done = decide(client, third, card).json()
+    assert done["run"]["state"] == "observed" and done["decision"]["by"] == f"user:{admin['user_id']}"
+    assert digest(d / "models") != before and _queue(client, owner) == []
+    assert decide(client, third, card).status_code == 422
+
+
+def test_a_crash_between_the_card_and_the_run_can_be_tried_again(client, monkeypatch):
+    from ironwright.bridge import gate
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    with monkeypatch.context() as m:
+        m.setattr(gate, "transition", lambda *a, **k: (_ for _ in ()).throw(OSError("killed")))
+        with pytest.raises(OSError):
+            decide(client, admin, card)
+    assert _queue(client, owner)[0]["unfinished"] is True
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+
+
+def _rewrite(c, who, **renames):
+    return c.post(f"/workspaces/{SLUG}/silver/draft", headers=bearer(who),
+                  json={"declined": [], "renames": renames})
+
+
+def test_a_renumbered_model_replaces_the_old_one(client):
+    """A redraft can give policies another number. Two files for one table both run, and the
+    last one wins, which put the raw names back."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    silver = workspace(client, owner) / "models" / "silver"
+    old = next(silver.glob("*_policies.sql"))
+    old.rename(silver / "09_policies.sql")
+    card = _card(client, owner, start_run(client, owner))
+    assert card["diff"][old.name].startswith("--- live/09_policies.sql")
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+    assert [p.name for p in silver.glob("*_policies.sql")] == [old.name]
+
+
+def test_the_map_step_cannot_undo_what_a_person_approved(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    assert _rewrite(client, owner).json()["gated"] is False
+    assert decide(client, admin, _card(client, owner, start_run(client, owner))).json()["run"]["state"] == "observed"
+    live = digest(d / "models")
+    r = _rewrite(client, owner, policies={"holder": "policy_holder"})
+    assert r.status_code == 200 and r.json()["gated"] is True, r.text
+    assert digest(d / "models") == live
+    # The choice is kept, and it goes live the way everything else does now.
+    card = _card(client, owner, start_run(client, owner))
+    assert "policies.policy_holder" in card["compliance"]["masked"]
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+    assert "policy_holder" in next((d / "models" / "silver").glob("*policies.sql")).read_text()
+
+
+def test_a_card_made_before_the_live_models_changed_is_refused(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    other = _card(client, owner, start_run(client, owner))
+    assert _rewrite(client, owner, policies={"premium": "yearly_premium"}).status_code == 200
+    live = digest(d / "models")
+    for stale in (card, other):
+        r = decide(client, admin, stale)
+        assert r.status_code == 422 and "live models changed" in r.json()["detail"]
+    assert digest(d / "models") == live
+    again = decide(client, admin, card, "reject", "draft it on today's models").json()
+    assert decide(client, admin, _card(client, owner, again["run"])).json()["run"]["state"] == "observed"
+    assert "yearly_premium" in next((d / "models" / "silver").glob("*policies.sql")).read_text()
+
+
+@pytest.mark.parametrize("gone", ["removed", "demoted"])
+def test_nobody_can_approve_for_a_requester_who_lost_the_role(client, gone):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    before = digest(d / "models")
+    card = _card(client, owner, start_run(client, admin))
+    path = f"/orgs/{owner['org_slug']}/members/{admin['user_id']}"
+    r = client.delete(path, headers=bearer(owner)) if gone == "removed" else \
+        client.put(path, headers=bearer(owner), json={"role": "member"})
+    assert r.status_code == 200, r.text
+    r = decide(client, owner, card)
+    assert r.status_code == 422 and "no longer ask" in r.json()["detail"]
+    assert digest(d / "models") == before
+
+
+def test_a_rename_in_the_map_step_does_not_hide_personal_data(client):
+    """The cast and the trim change the values, so only the name could tell. It was renamed."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    rows = "".join(f"C{i},Person {i},19{50 + i}-07-{10 + i}, Mixed{i}@Example.com \n" for i in range(12))
+    up = client.post("/uploads", headers=bearer(owner), files=[
+        ("files", ("customers.csv", ("customer_no,name,dob,email\n" + rows).encode(), "text/csv"))])
+    job = client.post(f"/uploads/{up.json()['id']}/profile", headers=bearer(owner))
+    Worker(JobStore()).run_once(job.json()["id"])
+    spec = client.get(f"/uploads/{up.json()['id']}/proposal", headers=bearer(owner)).json()["workspace"]
+    r = client.post("/workspaces", headers=bearer(owner), json={
+        "from_upload": up.json()["id"], "slug": SLUG, "spec": spec,
+        "silver": {"declined": [], "renames": {"customers": {"dob": "born", "email": "handle"}}}})
+    assert r.status_code == 201, r.text
+    out = start_run(client, owner)
+    card = client.get(f"{base()}/cards/{out['card_id']}", headers=bearer(owner))
+    assert set(card.json()["compliance"]["masked"]) == {"customers.born", "customers.handle", "customers.name"}
+    for raw in ("1955-07", "@Example.com", "@example.com", "Person 5"):
+        assert raw not in card.text
+
+
+def test_a_broken_workspace_file_is_a_422_and_records_nothing(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    (d / "workspace.yaml").write_text("kind: nonsense\n")
+    assert client.post(f"{base()}/runs", headers=bearer(owner), json={}).status_code == 422
+    assert decide(client, admin, card).status_code == 422
+    assert _card(client, owner, card)["decision"] is None
+
+
+def test_a_line_cut_off_by_a_crash_does_not_close_the_board(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    admin = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    card = _card(client, owner, start_run(client, owner))
+    for name in ("cards.jsonl", "audit.jsonl"):
+        with open(d / "bridge" / name, "a") as f:
+            f.write('{"card_id": "card-0')
+    assert _queue(client, owner)[0]["card_id"] == card["card_id"]
+    assert decide(client, admin, card).json()["run"]["state"] == "observed"
+    from ironwright.bridge import gate
+    assert gate.BridgeStore(d / "bridge").verify_audit_chain()
+
+
+def test_a_run_cannot_ask_to_be_judged_on_a_few_rows(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    workspace(client, owner)
+    assert client.post(f"{base()}/runs", headers=bearer(owner), json={"sample_rows": 1}).status_code == 422
 
 
 def test_a_rejection_goes_back_to_the_agent_and_comes_back_as_a_new_card(client):

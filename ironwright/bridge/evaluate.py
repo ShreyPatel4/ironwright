@@ -41,6 +41,9 @@ _PII_NAMES: list[tuple[str, re.Pattern[str]]] = [
                                r"(^|_)(first|last|full|middle|given|sur|customer|insured|holder|claimant|"
                                r"contact|person|patient|member|employee|owner)_?name$")),
 ]
+# A bare "name" is a person in a table of people, and a product or a shop elsewhere.
+_PEOPLE = re.compile(r"(^|_)(customer|client|member|patient|employee|claimant|insured|holder|policyholder|contact|"
+                     r"person|people|user|driver|beneficiar(y|ie)|subscriber|guest|student|agent|adjuster)s?(_|$)")
 _EMAIL_VALUE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.IGNORECASE)
 
 
@@ -63,9 +66,9 @@ def pii_tags(source: dict[str, Any], sensitive: list[str] | None = None) -> dict
                 if cls:
                     tags[c["name"]] = cls
     else:
-        for t in source.values():
+        for table, t in source.items():
             for name in t.column_names:
-                cls = _tag(name)
+                cls = _tag(name) or ("person_name" if name.lower() == "name" and _PEOPLE.search(table.lower()) else None)
                 if cls is None and pa.types.is_string(t.schema.field(name).type):
                     vals = [v for v in t.column(name).slice(0, 50).to_pylist() if v]
                     if vals and sum(bool(_EMAIL_VALUE.match(str(v).strip())) for v in vals) / len(vals) >= 0.8:

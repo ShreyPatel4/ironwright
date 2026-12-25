@@ -197,8 +197,8 @@ export default function MapStep({ journey, advance }) {
   async function rewrite() {
     setBusy(true); setErr(null); setRewritten(false);
     try {
-      await api.rewriteSilver(workspace.name, [...declined].sort(), kept.renames);
-      setRewritten(true);
+      const got = await api.rewriteSilver(workspace.name, [...declined].sort(), kept.renames);
+      setRewritten(got.gated ? "gated" : "live");
     } catch (e) { setErr(e); }
     setBusy(false);
   }
@@ -249,7 +249,9 @@ export default function MapStep({ journey, advance }) {
               <button className="btn" disabled={busy} onClick={rewrite} type="button">
                 {busy ? "Rewriting…" : "Rewrite the silver models"}
               </button>
-              {rewritten && <span className="note">Done. The next run builds them.</span>}
+              {rewritten && <span className="note">{rewritten === "gated"
+                ? "I kept your choices. A person approved the live models, so start a run on the Run board to change them."
+                : "Done. The next run builds them."}</span>}
             </div>
           )}
           {gaps.length > 0 && (

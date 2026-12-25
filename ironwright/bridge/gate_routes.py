@@ -10,6 +10,7 @@ no sessions still cannot approve its own change.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -22,18 +23,25 @@ from ..config import private_dir
 from ..ingest import silver_draft as sd
 from ..legacy import IngestError, read_upload
 from ..packs import list_packs
-from ..tenancy.models import Ctx
-from . import gate, supervisor
+from ..tenancy.models import Ctx, at_least
+from ..tenancy.service import role_in
+from . import evaluate, gate, supervisor
 
 router = APIRouter()
+log = logging.getLogger("ironwright.bridge")
 CtxDep = Annotated[Ctx, Depends(auth.ctx)]
 NO_CARD = "no such card"
+NO_PERMIT = ("this workspace's policy does not let the agent promote into {layer}, so I recorded nothing. "
+             "The card still waits here. Permit action:bridge.promote.{layer} for {agent} first")
+GONE = "the person who asked for this change can no longer ask for one in your org, so it cannot be approved"
+TRY_AGAIN = "your approval is kept, and the change is not live yet. Open the card and try again"
 NOT_HERE = "the bridge runs on a workspace built from your own uploads"
 
 
 class RunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    sample_rows: int = Field(default=gate.SAMPLE_ROWS, ge=1, le=5000)
+    # A test on a handful of rows proves nothing, and the requester picks this number.
+    sample_rows: int = Field(default=gate.SAMPLE_ROWS, ge=gate.SAMPLE_ROWS, le=5000)
 
 
 class DecideBody(BaseModel):
@@ -68,8 +76,7 @@ def _writer(d: Path):
     def write(layer: str, files: dict[str, str]) -> None:
         wt._models({layer: files})              # the same checks a workspace create runs
         folder = private_dir(d / "models" / layer)
-        for name, sql in files.items():
-            wt._replace(folder / name, sql)
+        gate.swap_models(folder, files)
     return write
 
 
@@ -77,23 +84,28 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int) ->
     d = _folder(c, name)
     if d is None:
         raise HTTPException(422, NOT_HERE)
-    pack = wt.load_workspace(c.org_id, name)
-    saved = sd.read_saved(c.org_id, name)
-    if saved is None:
-        raise HTTPException(422, "this workspace has no silver draft yet: queue a silver_draft job first")
-    spec = wt._normalize(c.org_id, wt._spec_of(d), wt._read_models(d))
     try:
+        pack = wt.load_workspace(c.org_id, name)
+        saved = sd.read_saved(c.org_id, name)
+        if saved is None:
+            raise HTTPException(422, "this workspace has no silver draft yet: queue a silver_draft job first")
+        spec = wt._normalize(c.org_id, wt._spec_of(d), wt._read_models(d))
         agent = supervisor.SilverBuilder(saved["draft"], spec, saved["declined"], saved["renames"])
         bronze = {s["name"]: read_upload(s) for s in spec["sources"]}
-    except (sd.DraftError, IngestError) as e:
+    except (sd.DraftError, IngestError, wt.WorkspaceError) as e:
         raise HTTPException(422, str(e)) from e
+
+    # The Map step can rename a column. Its tag goes with it.
+    pii = evaluate.pii_tags(bronze)
+    for renames in (saved["renames"] or {}).values():
+        pii.update({new: pii[old] for old, new in renames.items() if old in pii})
 
     def live() -> dict[str, str]:
         folder = d / "models" / "silver"
         return {p.name: p.read_text() for p in sorted(folder.glob("*.sql"))} if folder.is_dir() else {}
 
     return supervisor.Supervisor(store, agent, bronze, policy=pack.policies, writer=_writer(d),
-                                 live_models=live, sample_rows=sample_rows,
+                                 live_models=live, sample_rows=sample_rows, pii=pii,
                                  source={"kind": "silver_draft", "workspace": name})
 
 
@@ -116,7 +128,8 @@ def get_card(name: str, card_id: str, c: CtxDep) -> dict[str, Any]:
     try:
         if store is None:
             raise gate.GateError("no such card")
-        return store.card(card_id)
+        card = store.card(card_id)
+        return {**card, "unfinished": gate.unfinished(card, store.run(card["run_id"]))}
     except gate.GateError as e:
         raise HTTPException(404, NO_CARD) from e
 
@@ -145,10 +158,45 @@ def post_decide(name: str, card_id: str, body: DecideBody, c: CtxDep) -> dict[st
         raise HTTPException(404, NO_CARD) from e
     # Build what resumes the run first: a decision recorded with nothing able to act on it
     # would leave the run Approved with no route to wake it.
-    sup = _supervisor(c, name, store, store.run(card["run_id"])["sample_rows"])
+    run = store.run(card["run_id"])
+    sup = _supervisor(c, name, store, run["sample_rows"])
+    if body.decision == "approve":
+        _could_promote(c, card, run, sup)
     try:
         rec = gate.decide(store, card_id, by=c.principal, role=c.role, decision=body.decision,
                           content_hash=body.content_hash, reason=body.reason)
     except gate.GateError as e:
         raise HTTPException(422, str(e)) from e
-    return {"decision": rec, "run": sup.resume(card["run_id"])}
+    return {"decision": rec, "run": _resume(sup, store, card["run_id"])}
+
+
+def _could_promote(c: Ctx, card: dict[str, Any], run: dict[str, Any], sup: supervisor.Supervisor) -> None:
+    """Everything that would refuse the promotion anyway, asked before an approval is spent."""
+    if not gate.permit(run, sup.policy).allowed:
+        raise HTTPException(422, NO_PERMIT.format(layer=run["layer"], agent=run["agent"]))
+    if not auth.dev_open():
+        role = role_in(card["requested_by"].removeprefix("user:"), c.org_slug)
+        if role is None or not at_least(role, gate.APPROVER_ROLE):
+            raise HTTPException(422, GONE)
+    if gate.moved(card, sup.live_models(run["layer"]), run["change"]["models"]):
+        raise HTTPException(422, gate.STALE)
+
+
+def _resume(sup: supervisor.Supervisor, store: gate.BridgeStore, run_id: str) -> dict[str, Any]:
+    """The decision is saved by now. A failure after it is part of the answer and not an error,
+    because an error answer would also keep the decision out of the org's snapshot."""
+    try:
+        return sup.resume(run_id)
+    except Exception:  # noqa: BLE001
+        log.exception("bridge: run %s did not finish after its decision", run_id)
+        run = store.run(run_id)
+        return {"run_id": run_id, "state": run["state"], "card_id": run.get("card_id"), "interrupted": False,
+                "refused": TRY_AGAIN if run["state"] == gate.State.APPROVED else "the agent could not draft again"}
+
+
+def has_promoted(folder: Path, layer: str) -> bool:
+    """Did a person approve what is live in this layer? Then only the gate may replace it."""
+    if not (folder / "bridge").is_dir():
+        return False
+    return any(r["layer"] == layer and r["state"] in (gate.State.PROMOTED, gate.State.OBSERVED)
+               for r in gate.BridgeStore(folder / "bridge").runs())

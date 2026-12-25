@@ -234,7 +234,7 @@ class Supervisor:
             with tracer.span("supervisor.watch", run_id=rid, action=f"bridge.promote.{run['layer']}") as w:
                 try:
                     res = gate.promote(self.store, rid, policy=self.policy, live_dir=self.live_dir,
-                                       writer=self.writer, actor=self.agent.name)
+                                       writer=self.writer, actor=self.agent.name, live=self.live_models)
                 except GateError as e:
                     w.event("refused", reason=str(e))
                     self._step("promote", rid, refused=str(e))
@@ -283,6 +283,11 @@ class Supervisor:
             app = self.graph().compile(checkpointer=SqliteSaver(conn))
             cfg = {"configurable": {"thread_id": run_id}, "recursion_limit": 80}
             try:
+                if isinstance(value, Command) and app.get_state(cfg).next != ("approval",):
+                    # The graph moved on after a decision and then failed or was refused. Go
+                    # back to where it reads the store, which knows what was decided.
+                    app.update_state(cfg, {"refused": None}, as_node="settle")
+                    value = None
                 out = app.invoke(value, cfg)
             finally:
                 self._drop_staged(run_id)
@@ -376,10 +381,12 @@ def board(store: BridgeStore | None) -> dict[str, Any]:
         cell["states"][r["state"]] = cell["states"].get(r["state"], 0) + 1
         cell["retries"] += sum(1 for h in r["history"] if h["from"] == State.EVALUATED and h["to"] == State.DRAFTED)
         cell["escalations"] += len(r.get("cards", []))
-    queue = [{k: c.get(k) for k in ("card_id", "run_id", "kind", "layer", "agent", "requested_by", "tables",
-                                    "content_hash", "passed", "created")}
-             for c in cards if c.get("decision") is None
-             and next((r for r in runs if r["run_id"] == c["run_id"]), {}).get("card_id") == c["card_id"]]
+    by_run = {r["run_id"]: r for r in runs}
+    # An approved change that is not live yet still waits on a person, to try it again.
+    queue = [{"unfinished": gate.unfinished(c, by_run[c["run_id"]]), **{k: c.get(k) for k in ("card_id", "run_id", "kind", "layer", "agent", "requested_by", "tables",
+                                    "content_hash", "passed", "created")}}
+             for c in cards if by_run.get(c["run_id"], {}).get("card_id") == c["card_id"]
+             and (c.get("decision") is None or gate.unfinished(c, by_run[c["run_id"]]))]
     summaries = [{"run_id": r["run_id"], "layer": r["layer"], "agent": r["agent"], "state": r["state"],
                   "attempt": r["attempt"], "cycle": r["cycle"], "tables": r["tables"],
                   "requested_by": r["requested_by"], "card_id": r.get("card_id"),
