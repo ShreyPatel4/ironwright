@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState } from "react";
      #settings/<tab>         your org's settings
      #setup/<step>           the setup wizard
      #<view>                 that view of the workspace you had open last
-     #invite=, #reset=, #verify=   mailed links. These never stay in the history.
+     #invite=, #reset=, #verify=   mailed links. Once used, the token is taken out of the address.
 
    Anything else counts as no address, and the console picks the screen. */
 
