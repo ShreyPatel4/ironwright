@@ -622,9 +622,9 @@ def _read_promotions(store: BridgeStore) -> tuple[dict[str, dict[str, Any] | Non
             promoted.add(done["run_id"])
             reads = {**dict.fromkeys(map(model_table, done["files"])), **(done.get("reads") or {})}
             out.update(reads)
-            # No time means it is live and died before its run said so, so it is the newest.
-            at = live_since(runs[done["run_id"]]) if done["run_id"] in runs else None
-            last.update(dict.fromkeys(reads, at or float("inf")))
+            # The row's own time. A row from before it had one counts only once its run said so.
+            at = done.get("ts") or (live_since(runs[done["run_id"]]) if done["run_id"] in runs else None)
+            last.update(dict.fromkeys(reads, at or 0))
     for run in runs.values():
         at = live_since(run)
         if run["run_id"] not in promoted and at is not None:
@@ -651,7 +651,7 @@ def half_live(store: BridgeStore, live: Callable[[str], dict[str, str]]) -> set[
     for run in store.runs():
         if run["state"] == State.APPROVED and not store.idempotent(f"promote:{run['run_id']}:{run['content_hash']}"):
             if partly_live(store.card(run["card_id"]), live(run["layer"]), run["change"]["models"]):
-                since = max(h["ts"] for h in run["history"] if h["to"] == State.APPROVED)
+                since = run.get("wrote_at") or float("inf")  # its last try to write, not its approval
                 out |= {s for s in run["change"].get("reads") or run["tables"] if last.get(s, 0) < since}
     return out
 
@@ -942,6 +942,8 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
             refuse("approval", STALE_READING)
         # 6. edits
         steps.append("edits")
+        # If it dies between here and its row, this says when its models may have gone live.
+        store.put_run({**store.run(run_id), "wrote_at": time.time()})
         writer(change.layer, dict(change.models))
         # 7. outbox
         steps.append("outbox")
@@ -956,7 +958,7 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
                           evidence=ev.get("evidence", []))
         result = {"status": "promoted", "steps": steps, "run_id": run_id, "approved_by": d["by"],
                   "files": sorted(change.models), "audit_seq": row["seq"], "outbox": ob["id"],
-                  "reads": change.reads}
+                  "reads": change.reads, "ts": time.time()}
         store.remember(key, result)
         transition(store, run_id, State.PROMOTED, actor=actor, approved_by=d["by"])
         sp.set(status="promoted")

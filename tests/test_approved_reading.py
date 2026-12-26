@@ -547,3 +547,40 @@ def test_before_any_approval_one_card_still_stops_another_reading(client):  # no
     respec(client, bo, shape("fixed_width"))
     r = decide(client, bo, first)
     assert r.status_code == 422 and "would undo it" in r.json()["detail"]
+
+
+def _dies(monkeypatch, c, who, card, where, name) -> None:
+    def full(*_a, **_k):
+        raise OSError(28, "disk full")
+    with monkeypatch.context() as m:
+        m.setattr(where, name, full)
+        assert decide(c, who, card).json()["run"]["state"] == "approved"
+
+
+def test_a_promotion_from_before_its_last_try_settles_nothing(client, monkeypatch):  # noqa: F811
+    """It was approved first, and it wrote its models after the other one was promoted."""
+    owner, bo, _ = mail_approved(client)
+    other, card = _card(client, bo, start_run(client, bo)), moved_card(client, bo)
+    _dies(monkeypatch, client, owner, card, gate, "swap_models")
+    respec(client, bo, by((0, 1, 2)))
+    assert decide(client, owner, other).json()["run"]["state"] == "observed"
+    _dies(monkeypatch, client, owner, card, gate.BridgeStore, "append_outbox")
+    assert "did not finish" in held(client, bo) and job(client, bo, "run")["state"] == "failed"
+    assert not leaked(owner)
+
+
+def test_a_row_whose_run_never_said_promoted_is_not_the_newest_for_ever(client, monkeypatch):  # noqa: F811
+    owner, bo, _ = mail_approved(client)
+    first, real = _card(client, bo, start_run(client, bo)), gate.transition
+
+    def dies(store, run_id, to, **k):
+        if to == gate.State.PROMOTED:
+            raise OSError(28, "disk full")
+        return real(store, run_id, to, **k)
+    with monkeypatch.context() as m:
+        m.setattr(gate, "transition", dies)
+        assert decide(client, owner, first).json()["run"]["state"] == "approved"
+    _dies(monkeypatch, client, owner, moved_card(client, bo), gate.BridgeStore, "append_outbox")
+    respec(client, bo, by((0, 1, 2)))
+    assert "did not finish" in held(client, bo) and job(client, bo, "run")["state"] == "failed"
+    assert not leaked(owner)
