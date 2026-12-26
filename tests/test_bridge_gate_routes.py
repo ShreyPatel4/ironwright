@@ -1030,6 +1030,31 @@ def test_a_new_source_changes_no_table_that_was_approved(client, params):
     assert {n: now[n] for n in live} == live and len(now) == len(live) + 1
 
 
+def test_a_new_source_that_joins_an_approved_table_still_meets_it(client):
+    """Alone, `site` in visits is no key. With sites it is one, so the card has to show both ends."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    codes = [f"s{i:02d}" for i in range(20)]
+    d = _own_workspace(client, owner, {"visits.csv": ("member_no,site,amt\n" + "".join(
+        f"M-{i},{codes[i % 20]},{i}\n" for i in range(100))).encode()})
+    _promote_once(client, owner, bo)
+    up = client.post("/uploads", headers=bearer(bo), files=[("files", (
+        "sites.csv", ("site,manager_code\n" + "".join(f"{c},M{i}\n" for i, c in enumerate(codes))).encode(), "text/csv"))]).json()
+    src = {"name": "sites", "upload": f"{up['id']}/sites.csv", "format": "csv",
+           "layout": {"delimiter": ",", "header": True, "encoding": "utf-8"},
+           "columns": [{"name": "site", "type": "string", "key": True}, {"name": "manager_code", "type": "string"}]}
+    r = client.post(f"/workspaces/{SLUG}/sources", headers=bearer(bo), json={"from_upload": up["id"], "sources": [src]})
+    Worker(JobStore()).run_once(r.json()["draft_job"])
+    card = _card(client, bo, start_run(client, bo))
+    assert set(card["tables"]) == {"sites", "visits"}
+    assert decide(client, owner, card).json()["run"]["state"] == "observed"
+    wt.run_workspace(owner["org_id"], SLUG)
+    from ironwright.lake import Lakehouse
+    con = Lakehouse(wt.load_workspace(owner["org_id"], SLUG)).connect()
+    assert con.execute("select count(*) from silver_visits join silver_sites using (site)").fetchone()[0] == 100
+    assert len(list((d / "models" / "silver").glob("*.sql"))) == 2
+
+
 def test_a_source_is_drafted_beside_another_upload_with_the_same_file_name(client):
     owner = signup(client, "ann@example.com", "Org Ann")
     bo = join_as(client, owner, "bo", "admin")

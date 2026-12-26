@@ -629,14 +629,25 @@ def _profile_together(sources: list[dict[str, Any]]) -> tuple[dict[str, Any], li
     return out, named
 
 
+def _with_joined(only: Iterable[str], profile: dict[str, Any], named: list[dict[str, Any]]) -> set[str]:
+    """These sources and every one they join, directly or through another. Both ends of a
+    join are cleaned by one rule, so a new end drafted alone could meet nothing."""
+    of = {s["upload"]: s["name"] for s in named}
+    pairs = [{of[j[side].rpartition(".")[0]] for side in ("left", "right")} for j in profile["candidate_joins"]]
+    out = set(only)
+    while more := {n for p in pairs if p & out for n in p} - out:
+        out |= more
+    return out
+
+
 def redraft(org_id: str, slug: str, log: Callable[[str], Any], by: str = "",
             only: Iterable[str] | None = None) -> dict[str, Any]:
     """The job behind regenerate. It reads the latest upload of each source and keeps a new
     draft, with the human's earlier choices where they still mean something. It changes no
     model, so starting it, which a member may do, changes nothing a run executes.
 
-    `only` names the sources to draft. The others keep the draft they have, so a new source
-    does not bring changes to tables a person already approved."""
+    `only` names the sources to draft, and what they join is drafted with them. The others keep
+    the draft they have, so a new source brings no changes to tables it has nothing to do with."""
     d = wt._existing(org_id, slug)
     spec = wt._normalize(org_id, wt._spec_of(d), wt._read_models(d))
     profile, named = _profile_together(spec["sources"])
@@ -644,7 +655,8 @@ def redraft(org_id: str, slug: str, log: Callable[[str], Any], by: str = "",
     with _saving(org_id, slug):  # read here, or a choice made while this drafted would be lost
         saved = read_saved(org_id, slug) or {"declined": [], "renames": {}}
         if only is not None:
-            kept = {s["name"]: s for s in saved.get("draft", {}).get("sources", []) if s["name"] not in set(only)}
+            fresh = _with_joined(only, profile, named)
+            kept = {s["name"]: s for s in saved.get("draft", {}).get("sources", []) if s["name"] not in fresh}
             made = {"sources": [kept.get(s["name"], s) for s in made["sources"]]}
         _save(org_id, slug, made, set(saved["declined"]) & known_ids(made), saved["renames"], by)
     sources = made["sources"]

@@ -323,8 +323,10 @@ function AddDataset({ ws, onAdded }) {
             <p className="note" style={{ margin: "0 0 6px" }}>The source is added. A person approved the live silver
               here, so nothing from this file goes into silver without a card. It needs a draft first. When the
               draft is ready, start a run on the Run board, and a second admin approves it.</p>
-            {redraftId ? <JobState job={redraft} />
-              : <button className="btn" disabled={busy} onClick={draftAgain} type="button">Draft it</button>}
+            {redraftId && <JobState job={redraft} />}
+            {(!redraftId || ["failed", "cancelled"].includes(redraft?.state)) && (
+              <button className="btn" disabled={busy} onClick={draftAgain} type="button">Draft it</button>
+            )}
             {(redraft?.result?.errors ?? []).map((e) => <Err e={e} key={e} />)}
             {redraft?.error && <Err e={redraft.error} />}
           </div>
