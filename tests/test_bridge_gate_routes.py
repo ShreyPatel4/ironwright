@@ -536,7 +536,7 @@ def test_a_card_from_before_this_field_still_matches_its_hash():
     from ironwright.bridge.gate import Change
 
     old = Change(layer="silver", models={"01_a.sql": "select 1 as a"}, agent="agent:x", requested_by="user:y")
-    body = {k: v for k, v in old.to_dict().items() if k not in ("note", "chosen_by")}
+    body = {k: v for k, v in old.to_dict().items() if k not in ("note", "chosen_by", "reads")}
     was = hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
     assert Change.from_dict(body).content_hash() == was
     old.chosen_by = ["user:z"]
