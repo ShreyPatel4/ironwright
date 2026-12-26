@@ -3,6 +3,7 @@ old operational databases, CSV drops and JSON event logs. Everything comes out
 as Arrow tables of strings plus a few typed columns, exactly as received."""
 from __future__ import annotations
 
+import codecs
 import csv
 import glob
 import io
@@ -224,10 +225,12 @@ def _fixed_with_records(src: dict[str, Any], text: str) -> tuple[list[dict[str, 
 
 
 def reading(src: dict[str, Any]) -> dict[str, Any]:
-    """Everything in a source's spec that decides which bytes land in which bronze column.
+    """What in a source's layout and columns decides which bytes land in which bronze column.
     A model is approved for one reading: swap two fields and the same SQL reads something else."""
     layout = src.get("layout") or {}
-    out: dict[str, Any] = {"format": src["format"], "encoding": layout.get("encoding", "utf-8")}
+    # Two spellings of one encoding read the same, and _upload_text drops a BOM for plain utf-8 too.
+    encoding = codecs.lookup(layout.get("encoding", "utf-8")).name.removesuffix("-sig")
+    out: dict[str, Any] = {"format": src["format"], "encoding": encoding}
     if src["format"] == "fixed_width":
         return {**out, "fields": sorted(({k: f[k] for k in ("name", "start", "width")} for f in layout["fields"]),
                                         key=lambda f: f["start"])}

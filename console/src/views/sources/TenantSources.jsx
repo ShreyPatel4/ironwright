@@ -105,7 +105,14 @@ function SourceCard({ name, ws, role, versions, report, onChanged }) {
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
+  const [redraftId, setRedraftId] = useState(null);
+  const { job: redraft } = useJob(redraftId);
   const latest = versions.at(-1);
+
+  async function draftAgain() {
+    setErr(null); setRedraftId(null);
+    try { setRedraftId((await api.createJob("silver_draft", ws.name, { sources: [name] })).id); } catch (e) { setErr(e); }
+  }
 
   async function send() {
     setBusy(true); setErr(null);
@@ -141,7 +148,17 @@ function SourceCard({ name, ws, role, versions, report, onChanged }) {
         </table></div>
         {report && <DriftReport name={name} report={report} />}
         {report?.held && (
-          <p style={{ margin: "8px 0 0" }}><span className="badge hold">waits for approval</span> {report.held}</p>
+          <>
+            <p style={{ margin: "8px 0 0" }}><span className="badge hold">waits for approval</span> {report.held}</p>
+            {canAdmin(role) && (
+              <div className="row">
+                <button className="btn ghost" disabled={redraftId && !isDone(redraft)} onClick={draftAgain}
+                        type="button">Draft its silver again</button>
+                {redraftId && <JobState job={redraft} />}
+              </div>)}
+            {(redraft?.result?.errors ?? []).map((e) => <Err e={e} key={e} />)}
+            {redraft?.error && <Err e={redraft.error} />}
+          </>
         )}
         {report?.blocking && canAdmin(role) && (
           <SpecEditor key={`${latest.version}:${report.items.length}`} name={name} onSaved={() => onChanged({})}

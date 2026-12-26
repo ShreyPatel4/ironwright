@@ -119,10 +119,14 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
         folder = d / "models" / "silver"
         return {p.name: p.read_text() for p in sorted(folder.glob("*.sql"))} if folder.is_dir() else {}
 
+    by = (run or {}).get("requested_by") or c.principal
+    moved = gate.reads_changed(gate.approved_reads(store), {s["name"]: reading(s) for s in spec["sources"]})
+    # Whoever moved the names since the approval may ask for the card and never approve it.
+    authors = {who for s, r in moved.items() for who in sd.movers(saved, s, r["was"], r["now"])} - {by}
     return supervisor.Supervisor(store, agent, bronze, policy=pack.policies, writer=_writer(d),
                                  live_models=live, sample_rows=sample_rows, pii=pii,
                                  source={"kind": "silver_draft", "workspace": name, "choices": saved.get("rev", 0), "inputs": made_from},
-                                 chosen_by=_chose_since(saved, made_from, run))
+                                 chosen_by=sorted({*_chose_since(saved, made_from, run), *authors}))
 
 
 def _chose_since(saved: dict[str, Any], made_from: str, run: dict[str, Any] | None) -> list[str]:

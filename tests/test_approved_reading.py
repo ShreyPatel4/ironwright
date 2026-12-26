@@ -102,8 +102,8 @@ def test_one_admin_cannot_move_names_into_an_open_column(client, kind, mode):  #
     respec(client, bo, shape(kind, SWAPPED))
     done = job(client, bo, "run", {"mode": mode})
     assert not any(t.startswith("Person") for t in towns(owner))
-    assert done["state"] == "failed" and "second admin" in json.dumps(done["error"])
-    assert "second admin" in held(client, owner)
+    assert done["state"] == "failed" and "another admin" in json.dumps(done["error"])
+    assert "another admin" in held(client, owner)
 
 
 @pytest.mark.parametrize("kind", list(FILES))
@@ -144,7 +144,7 @@ def test_the_way_through_is_a_card_that_shows_the_move(client):  # noqa: F811
     card = _card(client, bo, start_run(client, bo))
     was, now = (card["reads_changed"]["members"][k]["fields"] for k in ("was", "now"))
     assert was == FIELDS and now == fields
-    assert decide(client, bo, card).status_code == 422          # who moved it cannot approve it
+    assert decide(client, bo, card).status_code == 422          # Bo asked for it
     assert job(client, bo, "run")["state"] == "failed"
     assert decide(client, owner, card).json()["run"]["state"] == "observed"
     assert held(client, owner) is None and job(client, bo, "run")["state"] == "succeeded"
@@ -242,9 +242,157 @@ def test_a_workspace_nobody_approved_anything_in_runs_as_before(client):  # noqa
 def test_what_a_reading_is_made_of():
     csv = {"format": "csv", "layout": {}, "columns": COLUMNS}
     assert reading(csv) == {"format": "csv", "encoding": "utf-8", "delimiter": ",", "header": True}
+    for layout in ({"encoding": "latin-1"}, {"delimiter": ";"}, {"header": False}):
+        assert reading({**csv, "layout": layout}) != reading(csv)
+    assert reading({**csv, "layout": {"encoding": "utf-8-sig"}}) == reading(csv)
+    assert reading({**csv, "layout": {"encoding": "latin-1"}}) == reading({**csv, "layout": {"encoding": "iso-8859-1"}})
     assert reading({**csv, "layout": {"header": False}})["names"] == ["member_no", "full_name", "town"]
     # An approval from before this field signed a hash without it.
     old = gate.Change(layer="silver", models={"a.sql": "select 1 as x"})
     assert "reads" in old.to_dict() and old.content_hash() == gate.Change.from_dict(
         {k: v for k, v in old.to_dict().items() if k != "reads"}).content_hash()
     assert gate.Change(layer="silver", models=old.models, reads={"a": reading(csv)}).content_hash() != old.content_hash()
+
+
+# ---------------------------------------------------------------- what the review of this got past
+
+COLS = [{"name": n, "type": "string", "key": n == "member_no"} for n in ("member_no", "field_b", "field_c")]
+MAIL = [(f"M{i:04d}", f"person{i}@mail.com", f"Lisbon{i % 7}") for i in range(60)]
+SHORT = "".join(f"{a},{b},{c}\n" for a, b, c in MAIL[:3])
+
+
+def _upload(c, who, text) -> str:
+    made = c.post("/uploads", headers=bearer(who), files=[("files", ("members.csv", text.encode(), "text/csv"))]).json()
+    return f"{made['id']}/members.csv"
+
+
+def _next(c, who, text) -> None:
+    r = c.post(f"/workspaces/{SLUG}/sources/members/versions", headers=bearer(who), json={"upload": _upload(c, who, text)})
+    assert r.status_code == 201, r.text
+
+
+def mail(c, order=(0, 1, 2)) -> tuple[dict, dict, Path]:
+    """Column names that say nothing, so the mask follows the values, and a check that can stop bronze."""
+    owner = signup(c, "ann@example.com", "Org Ann")
+    bo = join_as(c, owner, "bo", "admin")
+    ref = _upload(c, owner, "".join(",".join(r) + "\n" for r in MAIL))
+    spec = {"kind": "workspace", "version": 1, "title": "Mail", "reconcile": [],
+            "quality": [{"table": "bronze.members", "check": "row_count_min", "min": 10}],
+            "sources": [{"name": "members", "upload": ref, "format": "csv", **by(order)}]}
+    r = c.post("/workspaces", headers=bearer(owner), json={"from_upload": ref.split("/")[0], "slug": SLUG, "spec": spec})
+    assert r.status_code == 201, r.text
+    d = wt._existing(owner["org_id"], SLUG)
+    (d / "policies.yaml").write_text(yaml.safe_dump(PERMIT))
+    return owner, bo, d
+
+
+def by(order) -> dict:
+    return {"columns": [COLS[i] for i in order], "layout": {"delimiter": ",", "header": False, "encoding": "utf-8"}}
+
+
+def mail_approved(c) -> tuple[dict, dict, Path]:
+    owner, bo, d = mail(c)
+    job(c, owner, "silver_draft")
+    _promote_once(c, owner, bo)
+    assert job(c, owner, "run")["state"] == "succeeded" and not leaked(owner)
+    return owner, bo, d
+
+
+def leaked(who) -> bool:
+    con = Lakehouse(wt.load_workspace(who["org_id"], SLUG)).connect()
+    return "@mail.com" in str(con.execute("select * from silver_members").fetchall())
+
+
+def moved_card(c, who) -> dict:
+    respec(c, who, by(SWAPPED))
+    job(c, who, "silver_draft")
+    return _card(c, who, start_run(c, who))
+
+
+def test_who_moved_it_cannot_approve_the_move_for_somebody_else(client):  # noqa: F811
+    owner, bo, _ = approved(client, "fixed_width")
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    card = _card(client, owner, start_run(client, owner))
+    assert card["chosen_by"] == [f"user:{bo['user_id']}"]
+    assert decide(client, bo, card).status_code == 422
+    # Two admins are not stuck: Bo asks, and Ann looks at it.
+    card = _card(client, bo, start_run(client, bo))
+    assert card["chosen_by"] == [] and decide(client, owner, card).json()["run"]["state"] == "observed"
+    # From here on the move is approved, and Bo is no author of what comes next.
+    respec(client, owner, shape("fixed_width"))
+    card = _card(client, owner, start_run(client, owner))
+    assert card["chosen_by"] == [] and decide(client, bo, card).json()["run"]["state"] == "observed"
+
+
+def test_a_move_nobodys_name_is_on_is_approved_by_nobody(client):  # noqa: F811
+    owner, bo, d = approved(client, "csv")
+    spec = yaml.safe_load((d / "workspace.yaml").read_text())
+    spec["sources"][0].update(shape("csv", SWAPPED))
+    (d / "workspace.yaml").write_text(yaml.safe_dump(spec, sort_keys=False))
+    card = _card(client, owner, start_run(client, owner))
+    assert card["chosen_by"] == ["unknown"] and decide(client, bo, card).status_code == 422
+
+
+@pytest.mark.parametrize("mode", ["append", "full"])
+def test_new_sql_never_runs_over_rows_read_the_old_way(client, mode):  # noqa: F811
+    """A check stops the new rows, and bronze still shows the old ones."""
+    owner, bo, _ = mail_approved(client)
+    assert decide(client, owner, moved_card(client, bo)).json()["run"]["state"] == "observed"
+    _next(client, bo, SHORT)
+    done = job(client, bo, "run", {"mode": mode})
+    assert not leaked(owner)
+    if mode == "append":  # a rebuild reads the old file again, the way that is approved now
+        assert done["state"] == "failed" and "read another way" in json.dumps(done["error"])
+    _next(client, bo, "".join(f"{a},{b},{c}\n" for a, b, c in MAIL[:50]))
+    assert job(client, bo, "run", {"mode": mode})["state"] == "succeeded" and not leaked(owner)
+
+
+def test_rows_from_before_the_first_approval_count_too(client):  # noqa: F811
+    owner, bo, _ = mail(client, SWAPPED)
+    assert job(client, bo, "run")["state"] == "succeeded"
+    respec(client, bo, by((0, 1, 2)))
+    job(client, bo, "silver_draft")
+    _promote_once(client, bo, owner)
+    _next(client, bo, SHORT)
+    done = job(client, bo, "run")
+    assert done["state"] == "failed" and "read another way" in json.dumps(done["error"])
+
+
+def test_a_short_file_read_as_approved_keeps_the_last_good_rows(client):  # noqa: F811
+    owner, bo, _ = mail_approved(client)
+    _next(client, bo, SHORT)
+    assert job(client, bo, "run")["state"] == "succeeded" and not leaked(owner)
+
+
+def test_a_promotion_that_died_after_its_write_holds_the_source(client, monkeypatch):  # noqa: F811
+    owner, bo, _ = mail_approved(client)
+    card = moved_card(client, bo)
+    with monkeypatch.context() as m:
+        m.setattr(gate.BridgeStore, "append_outbox", lambda *_: (_ for _ in ()).throw(OSError(28, "disk full")))
+        assert decide(client, owner, card).json()["run"]["state"] == "approved"
+    respec(client, bo, by((0, 1, 2)))
+    assert "did not finish" in held(client, bo) and job(client, bo, "run")["state"] == "failed"
+    assert not leaked(owner)
+    respec(client, bo, by(SWAPPED))
+    assert decide(client, owner, card).json()["run"]["state"] == "observed" and held(client, bo) is None
+
+
+@pytest.mark.parametrize("damage", ["gone", "torn"])
+def test_a_missing_row_is_no_approval(client, damage):  # noqa: F811
+    owner, bo, d = approved(client, "csv")
+    path = d / "bridge" / "idempotency.jsonl"
+    path.unlink() if damage == "gone" else path.write_text(path.read_text().rstrip("\n"))
+    assert "no record" in held(client, bo) and job(client, bo, "run")["state"] == "failed"
+    assert decide(client, bo, _card(client, owner, start_run(client, owner))).json()["run"]["state"] == "observed"
+    assert held(client, bo) is None and job(client, bo, "run")["state"] == "succeeded"
+
+
+def test_the_sources_page_opens_on_damage_and_says_so(client):  # noqa: F811
+    owner, _, d = approved(client, "csv")
+    path = d / "bridge" / "idempotency.jsonl"
+    for bad in ("{oops\n", json.dumps({"key": 5, "result": {}}) + "\n"):
+        path.write_text(bad)
+        assert "cannot be read" in held(client, owner)
+    path.unlink()
+    (d / "policies.yaml").write_text("default: allow\n")
+    assert client.get(f"/workspaces/{SLUG}/drift", headers=bearer(owner)).status_code == 200

@@ -224,6 +224,8 @@ def test_a_file_read_another_way_waits_for_a_card_that_shows_it(browser, hosted)
     view(page, "Sources")
     source = page.get_by_role("region", name="source claims")
     source.get_by_text("waits for approval").wait_for()
+    source.get_by_role("button", name="Draft its silver again").click()
+    source.get_by_text("succeeded").wait_for()
     assert page.get_by_role("button", name="Run the pipeline").is_disabled()
     assert page.get_by_role("region", name="source policies").get_by_text("waits for approval").count() == 0
 

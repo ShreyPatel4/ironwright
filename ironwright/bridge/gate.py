@@ -587,12 +587,39 @@ def moved(card: dict[str, Any], live: dict[str, str], models: dict[str, str]) ->
 
 def approved_reads(store: BridgeStore) -> dict[str, dict[str, Any] | None]:
     """{source: the reading a person approved its live model for}, from the promotions in the order
-    they happened. None where a promotion from before readings were kept built that table."""
+    they happened. None where a model went live and no reading is on record for it: a promotion
+    from before readings were kept, one whose row is gone, or one that died after its write."""
     out: dict[str, dict[str, Any] | None] = {}
+    last: dict[str, float] = {}     # when each source was last promoted with a row to show for it
+    runs = {r["run_id"]: r for r in store.runs()}
+
+    def live_since(run: dict[str, Any]) -> float | None:
+        return max((h["ts"] for h in run["history"] if h["to"] == State.PROMOTED), default=None)
+
+    promoted = set()
     for row in store._lines("idempotency.jsonl"):
         if row["key"].startswith("promote:"):
             done = row["result"]
-            out.update(done["reads"] if "reads" in done else {model_table(f): None for f in done["files"]})
+            promoted.add(done["run_id"])
+            reads = done["reads"] if "reads" in done else dict.fromkeys(map(model_table, done["files"]))
+            out.update(reads)
+            # No time means it is live and died before its run said so, so it is the newest.
+            at = live_since(runs[done["run_id"]]) if done["run_id"] in runs else None
+            last.update(dict.fromkeys(reads, at or float("inf")))
+    for run in runs.values():
+        at = live_since(run)
+        if run["run_id"] not in promoted and at is not None:
+            out.update({t: None for t in run["tables"] if last.get(t, 0) < at})
+    return out
+
+
+def half_live(store: BridgeStore, live: Callable[[str], dict[str, str]]) -> set[str]:
+    """The sources of an approved change that wrote its models and died before its row."""
+    out: set[str] = set()
+    for run in store.runs():
+        if run["state"] == State.APPROVED and not store.idempotent(f"promote:{run['run_id']}:{run['content_hash']}"):
+            if partly_live(store.card(run["card_id"]), live(run["layer"]), run["change"]["models"]):
+                out |= set(run["change"].get("reads") or run["tables"])
     return out
 
 

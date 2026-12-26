@@ -42,7 +42,7 @@ from ..config import FILE_NAME, private_dir, safe_child
 from ..legacy import RECORD_HEADER as _RECORD_HEADER
 from ..legacy import RECORD_TRAILER as _RECORD_TRAILER
 from ..legacy import TRAILER_CELL as _TRAILER
-from ..legacy import IngestError, read_upload
+from ..legacy import IngestError, read_upload, reading
 from .profiler import (
     _COMPACT_DATE,
     _DATE_FORMATS,
@@ -529,9 +529,45 @@ def _record(org_id: str, slug: str, record: dict[str, Any], was: dict[str, Any] 
             add(UNKNOWN)
         if now != before:
             add(_person(org_id, by) or UNKNOWN)
-    record = {**record, "rev": rev, "chose": chose, "inputs": now}
+    record = {**record, "rev": rev, "chose": chose, "inputs": now,
+              "moved": _moved(was, sources_before, sources_of(org_id, slug), _person(org_id, by) or UNKNOWN)}
     wt._replace(_saved_path(org_id, slug), json.dumps(record, indent=1, sort_keys=True))
     return record
+
+
+MAX_MOVES = 200  # past it the oldest go, and what they covered counts as unknown
+
+
+def reading_id(read: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(read, sort_keys=True).encode()).hexdigest()
+
+
+def _moved(was: dict[str, Any] | None, before: Any, after: Any, who: str) -> dict[str, list[dict[str, str]]]:
+    """Per source, who changed how its file is read, in order, from which reading to which."""
+    out = {s: list(rows) for s, rows in ((was or {}).get("moved") or {}).items()}
+    old = {s["name"]: reading_id(reading(s)) for s in before or []}
+    for src in after or []:
+        now = reading_id(reading(src))
+        if src["name"] in old and old[src["name"]] != now:
+            rows = [*out.get(src["name"], []), {"by": who, "was": old[src["name"]], "now": now}]
+            out[src["name"]] = rows[-MAX_MOVES:]
+    return out
+
+
+def movers(saved: dict[str, Any], source: str, approved: dict[str, Any] | None, now: dict[str, Any]) -> set[str]:
+    """Who took this source from the approved reading to the one it has. A step nobody's name
+    is on adds the unknown person. With no approved reading on record it is everyone listed."""
+    from ..bridge.gate import UNKNOWN
+    rows = (saved.get("moved") or {}).get(source, [])
+    if approved is None:
+        return {r["by"] for r in rows}
+    at = reading_id(approved)
+    since = next((i + 1 for i in range(len(rows) - 1, -1, -1) if rows[i]["now"] == at), 0)
+    out = set()
+    for row in rows[since:]:
+        out |= {row["by"]} if row["was"] == at else {row["by"], UNKNOWN}
+        at = row["now"]
+    return out if at == reading_id(now) else out | {UNKNOWN}
 
 
 def _person(org_id: str, by: str) -> str | None:

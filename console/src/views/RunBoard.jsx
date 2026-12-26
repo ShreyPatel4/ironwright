@@ -106,7 +106,7 @@ function Card({ ws, card, onDecided }) {
       </p>
       {card.note && <p className="note">{card.note}</p>}
       {(card.chosen_by ?? []).length > 0 && (
-        <p className="note">What this draft is made from changed after it was asked for. {card.chosen_by.includes("unknown")
+        <p className="note">What this draft is made from changed after it was asked for, or since the last approval. {card.chosen_by.includes("unknown")
           ? "I have no record of who changed it, so nobody can approve it. Start a new run."
           : <>These people changed it and cannot approve it: <span className="mono">{card.chosen_by.join(", ")}</span>.</>}</p>)}
 

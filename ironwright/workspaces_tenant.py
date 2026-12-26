@@ -880,33 +880,66 @@ def add_sources(org_id: str, slug: str, sources: Any, *, models: Any = None, cre
 
 
 NOT_AS_APPROVED = ("source {source}: how its file is read changed after a person approved its live model, so a "
-                   "column can now hold something the approved model does not mask. Start a run on the Run board, "
-                   "have a second admin approve its card, then run again. Or put the old layout back.")
+                   "column can now hold something the approved model does not mask. {way_out}")
+NOT_ON_RECORD = ("source {source}: its live model was approved, and I have no record of how the file was read then. "
+                 "Start a run on the Run board, have another admin approve its card, then run again.")
+NOT_FINISHED = ("source {source}: its new model went live and the promotion did not finish. Open its card on the Run "
+                "board and try again, then run again.")
+OLD_ROWS = ("source {source}: the new version was not loaded, and the rows from before were read another way than "
+            "the live model was approved for. I left silver as it was. Upload a version that passes its checks.")
+WAY_OUT = ("Whoever changed it starts a run on the Run board, and another admin approves the card. Then run again. "
+           "If the card does not show this source, draft its silver again first.")
+
+
+def _approved(d: Path) -> dict[str, dict[str, Any] | None]:
+    from .bridge import gate
+    if not (d / "bridge").is_dir():
+        return {}
+    try:
+        return gate.approved_reads(gate.BridgeStore(d / "bridge"))
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise NotApproved("the record of what was approved cannot be read, so I load nothing") from e
 
 
 def _held(d: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
     """{source: why} for each source no run may load yet. It compares with what was approved and
     not with the last layout: a drop and a later add would each look harmless."""
     from .bridge import gate
-    if not (d / "bridge").is_dir():
-        return {}
-    try:
-        approved = gate.approved_reads(gate.BridgeStore(d / "bridge"))
-    except (ValueError, KeyError, TypeError) as e:
-        raise NotApproved("the record of what was approved cannot be read, so I load nothing") from e
+    approved = _approved(d)
     changed = gate.reads_changed(approved, {s["name"]: reading(s) for s in sources})
-    return {s: NOT_AS_APPROVED.format(source=s) for s in changed}
+    out = {s: (NOT_AS_APPROVED if r["was"] else NOT_ON_RECORD).format(source=s, way_out=WAY_OUT)
+           for s, r in changed.items()}
+    if (d / "bridge").is_dir():
+        models = _read_models(d)
+        half = gate.half_live(gate.BridgeStore(d / "bridge"), lambda layer: models.get(layer, {}))
+        out |= {s["name"]: NOT_FINISHED.format(source=s["name"]) for s in sources if s["name"] in half}
+    return out
 
 
-def _gate_reading(d: Path, pack: Pack) -> None:
-    """Also pins the models this run executes. A promotion while it runs would pair new SQL
-    with files read the old way, and nobody approved that pair."""
+def _gate_reading(d: Path, pack: Pack) -> dict[str, dict[str, Any] | None]:
+    """The approved readings, once every source is read that way. It also pins the models this
+    run executes. A promotion while it runs would pair new SQL with files read the old way, and
+    nobody approved that pair."""
     from .bridge.gate_routes import layer_lock
     with layer_lock(d):
-        held = _held(d, pack.spec["sources"])
+        held, approved = _held(d, pack.spec["sources"]), _approved(d)
         pack.pinned_models = {layer: pack.models(layer) for layer in MODEL_LAYERS}
     if held:
         raise NotApproved(" ".join(held.values()))
+    return approved
+
+
+def _gate_rows(d: Path, approved: dict[str, dict[str, Any] | None], report: dict[str, Any]) -> None:
+    """A write that its checks stopped leaves the last loaded rows in place, and silver would be
+    built from them. They count only if they were read the way the live model was approved for."""
+    stale = []
+    for source in sorted(approved):
+        runs = [run for r in _read_versions(d, source) for run in r["runs"]]
+        last = max(runs, key=lambda run: run["run_id"], default=None)
+        if last and last["run_id"] != report["run_id"] and last.get("reading") != approved[source]:
+            stale.append(OLD_ROWS.format(source=source))
+    if stale:
+        raise NotApproved(" ".join(stale))
 
 
 def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
@@ -916,7 +949,10 @@ def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
     _ensure_versions(org_id, d)
     ontology, models = _impact_inputs(d)
     sources, impact = {}, []
-    held = _held(d, load_workspace(org_id, slug).spec["sources"])
+    try:
+        held = _held(d, _spec_of(d).get("sources") or [])
+    except NotApproved as e:
+        held = {s["name"]: str(e) for s in _spec_of(d).get("sources") or []}
     for raw in _spec_of(d).get("sources") or []:
         latest = _read_versions(d, raw["name"])[-1]
         report = latest["drift"]
@@ -1014,11 +1050,12 @@ def _rebuild_bronze(org_id: str, d: Path, pack: Pack, tracer: Any, base_id: str)
         lake.write_wap(f"bronze.{src['name']}", data, [], run_id, "append", tracer)
         with _versions_lock(d):
             record = next(r for r in _read_versions(d, src["name"]) if r["version"] == record["version"])
-            record["runs"] = [{"run_id": run_id, "rows": data.num_rows}]
+            record["runs"] = [{"run_id": run_id, "rows": data.num_rows,
+                               "reading": reading({**record["source"], "name": src["name"]})}]
             _save_version(d, src["name"], record)
 
 
-def _record_runs(d: Path, pack: Pack, report: dict[str, Any]) -> None:
+def _record_runs(d: Path, pack: Pack, report: dict[str, Any], read_as: dict[str, dict[str, Any]]) -> None:
     writes = {w["table"]: w for w in report["writes"]}
     for src in pack.spec["sources"]:
         w = writes.get(f"bronze.{src['name']}")
@@ -1026,7 +1063,7 @@ def _record_runs(d: Path, pack: Pack, report: dict[str, Any]) -> None:
             continue
         with _versions_lock(d):
             latest = _loaded_version(_read_versions(d, src["name"]), src)
-            latest["runs"].append({"run_id": report["run_id"], "rows": w["rows"]})
+            latest["runs"].append({"run_id": report["run_id"], "rows": w["rows"], "reading": read_as[src["name"]]})
             latest["source"] = {"format": src["format"], "layout": src["layout"], "columns": src["columns"],
                                 "records": src["records"]}
             _save_version(d, src["name"], latest)
@@ -1122,7 +1159,8 @@ def run_workspace(org_id: str, slug: str, mode: str = "append") -> dict[str, Any
     d = _existing(org_id, slug)
     _ensure_versions(org_id, d)
     pack = load_workspace(org_id, slug)
-    _gate_reading(d, pack)
+    approved = _gate_reading(d, pack)
+    read_as = {s["name"]: reading(s) for s in pack.spec["sources"]}  # before drift takes a column out
     _gate_drift(org_id, d, pack)
     tracer = Tracer(pack.paths.ensure().traces)
     args = argparse.Namespace(seed=None, limit=None, web_dir=None)
@@ -1130,9 +1168,13 @@ def run_workspace(org_id: str, slug: str, mode: str = "append") -> dict[str, Any
     if mode == "full":
         _rebuild_bronze(org_id, d, pack, tracer, run_id)
         run_id = f"{run_id}z"
-    migrated = migrate(pack, tracer, run_id)
+
+    def bronze_landed(report: dict[str, Any]) -> None:
+        # Recorded before any model runs: these rows are in bronze even if a model then fails.
+        _record_runs(d, pack, report, read_as)
+        _gate_rows(d, approved, report)
+    migrated = migrate(pack, tracer, run_id, after_bronze=bronze_landed)
     _save(pack, "migrate", migrated)
-    _record_runs(d, pack, migrated)
     STAGES["reconcile"](pack, tracer, args)
     if pack.ontology:
         STAGES["ontology"](pack, tracer, args)
