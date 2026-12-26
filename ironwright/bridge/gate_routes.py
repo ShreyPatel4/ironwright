@@ -242,7 +242,7 @@ def _decide(name: str, card_id: str, body: DecideBody, c: Ctx) -> dict[str, Any]
     elif gate.unfinished(card, run):
         now = card, sup.live_models(run["layer"]), run["change"]["models"]
         # Only when a retry can finish it. Otherwise the card would refuse both answers.
-        if gate.partly_live(*now) and not gate.moved(*now):
+        if gate.partly_live(*now) and not gate.moved(*now) and not gate.reading_moved(store, card, run["change"].get("reads") or {}):
             raise HTTPException(422, "this change is live already, or part of it is. Try again, and I finish it")
     try:
         rec = gate.decide(store, card_id, by=c.principal, role=c.role, decision=body.decision,
@@ -262,6 +262,8 @@ def _could_promote(c: Ctx, name: str, card: dict[str, Any], run: dict[str, Any],
             raise HTTPException(422, GONE)
     if gate.moved(card, sup.live_models(run["layer"]), run["change"]["models"]):
         raise HTTPException(422, gate.STALE)
+    if gate.reading_moved(sup.store, card, run["change"].get("reads") or {}):
+        raise HTTPException(422, gate.STALE_READING)
     # Only before it is signed: a promotion that did not finish must stay possible to finish,
     # and a run checks the reading again anyway.
     if card.get("decision") is None:

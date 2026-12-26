@@ -396,3 +396,87 @@ def test_the_sources_page_opens_on_damage_and_says_so(client):  # noqa: F811
     path.unlink()
     (d / "policies.yaml").write_text("default: allow\n")
     assert client.get(f"/workspaces/{SLUG}/drift", headers=bearer(owner)).status_code == 200
+
+
+def test_an_old_card_cannot_bring_an_old_reading_back(client):  # noqa: F811
+    """The SQL is the same under both, so the old card looked harmless and named nobody."""
+    owner, bo, _ = approved(client, "fixed_width")
+    old = _card(client, owner, start_run(client, owner))
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    assert decide(client, owner, _card(client, bo, start_run(client, bo))).json()["run"]["state"] == "observed"
+    respec(client, bo, shape("fixed_width"))
+    r = decide(client, bo, old)
+    assert r.status_code == 422 and "would undo it" in r.json()["detail"]
+    again = _card(client, owner, decide(client, bo, old, "reject", reason="old").json()["run"])
+    assert again["chosen_by"] == [f"user:{bo['user_id']}"] and "members" in again["reads_changed"]
+    assert decide(client, bo, again).status_code == 422 and job(client, bo, "run")["state"] == "failed"
+
+
+def test_the_gate_itself_refuses_the_old_card(client, monkeypatch):  # noqa: F811
+    """An approval saved before the other reading was approved does not count at the promotion."""
+    owner, bo, d = approved(client, "fixed_width")
+    old = _card(client, owner, start_run(client, owner))
+    with monkeypatch.context() as m:
+        m.setattr(gate, "swap_models", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        assert decide(client, bo, old).json()["run"]["state"] == "approved"
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    assert decide(client, owner, _card(client, bo, start_run(client, bo))).json()["run"]["state"] == "observed"
+    with pytest.raises(gate.GateError, match="would undo it"):
+        gate.promote(gate.BridgeStore(d / "bridge"), old["run_id"], PERMIT, live_dir=d / "models")
+    assert decide(client, bo, old).status_code == 422
+    assert decide(client, bo, old, "reject", reason="old").status_code == 200    # and it can be closed
+
+
+def test_two_cards_of_one_reading_both_go_through(client):  # noqa: F811
+    owner, bo, _ = approved(client, "fixed_width")
+    cards = [_card(client, owner, start_run(client, owner)) for _ in range(2)]
+    for card in cards:
+        assert decide(client, bo, card).json()["run"]["state"] == "observed"
+
+
+def test_two_admins_who_both_moved_it_have_a_way_out(client):  # noqa: F811
+    owner, bo, _ = approved(client, "fixed_width")
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    respec(client, owner, shape("fixed_width", (1, 0, 2)))
+    refused = decide(client, bo, _card(client, owner, start_run(client, owner)))
+    assert refused.status_code == 422 and "put the approved layout back first" in refused.json()["detail"]
+    respec(client, owner, shape("fixed_width"))
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    assert decide(client, owner, _card(client, bo, start_run(client, bo))).json()["run"]["state"] == "observed"
+
+
+def test_two_admins_are_not_stuck_when_no_reading_is_on_record(client):  # noqa: F811
+    owner, bo, d = approved(client, "fixed_width")
+    (d / "bridge" / "idempotency.jsonl").unlink()
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    respec(client, owner, shape("fixed_width"))
+    card = _card(client, bo, start_run(client, bo))
+    assert card["chosen_by"] == [f"user:{owner['user_id']}"]
+    card = _card(client, owner, start_run(client, owner))
+    assert decide(client, bo, card).json()["run"]["state"] == "observed"
+
+
+def test_rows_no_record_names_do_not_count_as_approved(client, monkeypatch):  # noqa: F811
+    """A run that died after bronze. Then the old reading is approved again, and a check stops the next file."""
+    owner, bo, _ = mail_approved(client)
+    assert decide(client, owner, moved_card(client, bo)).json()["run"]["state"] == "observed"
+    with monkeypatch.context() as m:
+        m.setattr(wt, "_record_runs", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        assert job(client, bo, "run")["state"] == "failed"
+    respec(client, bo, by((0, 1, 2)))
+    job(client, bo, "silver_draft")
+    assert decide(client, owner, _card(client, bo, start_run(client, bo))).json()["run"]["state"] == "observed"
+    _next(client, bo, SHORT)
+    done = job(client, bo, "run")
+    assert not leaked(owner) and done["state"] == "failed" and "read another way" in json.dumps(done["error"])
+
+
+def test_damaged_cards_are_said_and_load_nothing(client, monkeypatch):  # noqa: F811
+    owner, bo, d = mail_approved(client)
+    card = moved_card(client, bo)
+    with monkeypatch.context() as m:
+        m.setattr(gate.BridgeStore, "append_outbox", lambda *_: (_ for _ in ()).throw(OSError(28, "disk full")))
+        decide(client, owner, card)
+    for bad in ("{oops\n", ""):
+        (d / "bridge" / "cards.jsonl").write_text(bad)
+        assert "cannot be read" in held(client, owner)

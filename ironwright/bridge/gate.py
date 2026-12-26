@@ -577,6 +577,10 @@ def _base(live: dict[str, str], models: dict[str, str]) -> dict[str, str]:
 STALE = "the live models changed after this card was made. Reject it with a reason, and the agent drafts again"
 
 
+STALE_READING = ("another way to read a file was approved after this card was made, and this card would undo it. "
+                 "Reject it with a reason, and the agent drafts again")
+
+
 def moved(card: dict[str, Any], live: dict[str, str], models: dict[str, str]) -> bool:
     """Would this change overwrite something nobody saw on the card? A table that already
     holds the change itself does not count, so a promotion that died halfway can finish."""
@@ -611,6 +615,17 @@ def approved_reads(store: BridgeStore) -> dict[str, dict[str, Any] | None]:
         if run["run_id"] not in promoted and at is not None:
             out.update({t: None for t in run["tables"] if last.get(t, 0) < at})
     return out
+
+
+def _read_base(approved: dict[str, dict[str, Any] | None], reads: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    return {s: approved[s] for s in reads if s in approved}
+
+
+def reading_moved(store: BridgeStore, card: dict[str, Any], reads: dict[str, dict[str, Any]]) -> bool:
+    """Was another reading approved since this card was made? The SQL can be the same, so moved()
+    does not see it, and the card says nothing about the reading it would bring back."""
+    was, now = card.get("read_base") or {}, _read_base(approved_reads(store), reads)
+    return any(now[s] != reads[s] and (s not in was or now[s] != was[s]) for s in now)
 
 
 def half_live(store: BridgeStore, live: Callable[[str], dict[str, str]]) -> set[str]:
@@ -659,6 +674,7 @@ def _package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[
             "content_hash": run["content_hash"], "tables": run["tables"],
             "diff": _diff(live_models, change["models"]),
             "base": _base(live_models, change["models"]),
+            "read_base": _read_base(approved_reads(store), change.get("reads") or {}),
             "reads_changed": reads_changed(approved_reads(store), change.get("reads") or {}),
             "samples": staged.samples(pii),
             "staged": {"schema": staged.schema, "inputs": staged.inputs, "tables": staged.tables,
@@ -694,10 +710,12 @@ def _check_decider(by: str, role: str, card: dict[str, Any], approving: bool) ->
         raise GateError("the requester cannot approve their own change")
     if approving and UNKNOWN in (card.get("chosen_by") or []):
         raise GateError("what this draft is made from changed after it was asked for, and I have no record of who "
-                        "changed it, so nobody can approve it. Start a new run")
+                        "changed it, so nobody can approve it. Start a new run. If the new card says the same, put the approved "
+                        "layout back and change it again")
     if approving and by in (card.get("chosen_by") or []):
         raise GateError("you changed the choices or the sources this draft was made from, so you cannot approve it. Another admin "
-                        "can. Or start a new run yourself, and let someone else approve that one")
+                        "can. Or start a new run yourself, and let someone else approve that one. If you both changed how a file "
+                        "is read, put the approved layout back first, and let one of you make the whole change")
     if role not in ROLES or not at_least(role, APPROVER_ROLE):
         raise GateError(f"approving a promotion needs the {APPROVER_ROLE} role")
 
@@ -902,6 +920,8 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
             refuse("approval", "the approval signed another hash")
         if live is not None and moved(card, live(change.layer), change.models):
             refuse("approval", STALE)  # the person approved a diff against models that are gone
+        if reading_moved(store, card, change.reads):
+            refuse("approval", STALE_READING)
         # 6. edits
         steps.append("edits")
         writer(change.layer, dict(change.models))

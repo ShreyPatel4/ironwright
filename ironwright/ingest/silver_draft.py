@@ -556,11 +556,12 @@ def _moved(was: dict[str, Any] | None, before: Any, after: Any, who: str) -> dic
 
 def movers(saved: dict[str, Any], source: str, approved: dict[str, Any] | None, now: dict[str, Any]) -> set[str]:
     """Who took this source from the approved reading to the one it has. A step nobody's name
-    is on adds the unknown person. With no approved reading on record it is everyone listed."""
+    is on adds the unknown person. With no approved reading on record there is no start to count
+    from, and everyone ever listed would leave two admins stuck, so it is the last one."""
     from ..bridge.gate import UNKNOWN
     rows = (saved.get("moved") or {}).get(source, [])
     if approved is None:
-        return {r["by"] for r in rows}
+        return {r["by"] for r in rows[-1:]}
     at = reading_id(approved)
     since = next((i + 1 for i in range(len(rows) - 1, -1, -1) if rows[i]["now"] == at), 0)
     out = set()

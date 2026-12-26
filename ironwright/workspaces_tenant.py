@@ -891,6 +891,9 @@ WAY_OUT = ("Whoever changed it starts a run on the Run board, and another admin 
            "If the card does not show this source, draft its silver again first.")
 
 
+NO_LEDGER = "the record of what was approved cannot be read, so I load nothing"
+
+
 def _approved(d: Path) -> dict[str, dict[str, Any] | None]:
     from .bridge import gate
     if not (d / "bridge").is_dir():
@@ -898,7 +901,7 @@ def _approved(d: Path) -> dict[str, dict[str, Any] | None]:
     try:
         return gate.approved_reads(gate.BridgeStore(d / "bridge"))
     except (ValueError, KeyError, TypeError, AttributeError) as e:
-        raise NotApproved("the record of what was approved cannot be read, so I load nothing") from e
+        raise NotApproved(NO_LEDGER) from e
 
 
 def _held(d: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
@@ -911,7 +914,10 @@ def _held(d: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
            for s, r in changed.items()}
     if (d / "bridge").is_dir():
         models = _read_models(d)
-        half = gate.half_live(gate.BridgeStore(d / "bridge"), lambda layer: models.get(layer, {}))
+        try:
+            half = gate.half_live(gate.BridgeStore(d / "bridge"), lambda layer: models.get(layer, {}))
+        except (ValueError, KeyError, TypeError, AttributeError, gate.GateError) as e:
+            raise NotApproved(NO_LEDGER) from e
         out |= {s["name"]: NOT_FINISHED.format(source=s["name"]) for s in sources if s["name"] in half}
     return out
 
@@ -929,14 +935,22 @@ def _gate_reading(d: Path, pack: Pack) -> dict[str, dict[str, Any] | None]:
     return approved
 
 
-def _gate_rows(d: Path, approved: dict[str, dict[str, Any] | None], report: dict[str, Any]) -> None:
+def _gate_rows(d: Path, pack: Pack, approved: dict[str, dict[str, Any] | None], report: dict[str, Any]) -> None:
     """A write that its checks stopped leaves the last loaded rows in place, and silver would be
-    built from them. They count only if they were read the way the live model was approved for."""
+    built from them. They count only if they were read the way the live model was approved for.
+    I ask the lake which rows those are: a run that died can leave some that no record names."""
+    from .lake import Lakehouse
+    landed = {w["table"] for w in report["writes"] if w["published"]}
     stale = []
     for source in sorted(approved):
-        runs = [run for r in _read_versions(d, source) for run in r["runs"]]
-        last = max(runs, key=lambda run: run["run_id"], default=None)
-        if last and last["run_id"] != report["run_id"] and last.get("reading") != approved[source]:
+        if f"bronze.{source}" in landed:
+            continue
+        try:
+            last = pc.max(Lakehouse(pack).read(f"bronze.{source}").column("_run_id")).as_py()
+        except NoSuchTableError:
+            continue
+        read_as = {run["run_id"]: run.get("reading") for r in _read_versions(d, source) for run in r["runs"]}
+        if last is not None and (read_as.get(last) is None or read_as[last] != approved[source]):
             stale.append(OLD_ROWS.format(source=source))
     if stale:
         raise NotApproved(" ".join(stale))
@@ -1172,7 +1186,7 @@ def run_workspace(org_id: str, slug: str, mode: str = "append") -> dict[str, Any
     def bronze_landed(report: dict[str, Any]) -> None:
         # Recorded before any model runs: these rows are in bronze even if a model then fails.
         _record_runs(d, pack, report, read_as)
-        _gate_rows(d, approved, report)
+        _gate_rows(d, pack, approved, report)
     migrated = migrate(pack, tracer, run_id, after_bronze=bronze_landed)
     _save(pack, "migrate", migrated)
     STAGES["reconcile"](pack, tracer, args)
