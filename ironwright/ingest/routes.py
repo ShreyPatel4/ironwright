@@ -155,7 +155,10 @@ def add_sources(name: str, body: AddSourcesBody, c: CtxDep) -> dict[str, Any]:
     if not journey_routes._inside_upload({"sources": body.sources}, body.from_upload):
         raise HTTPException(422, "every source has to come from the upload named in from_upload")
     with _answers(), silver_draft.changing_sources(c.org_id, name, c.principal):
-        return {"sources": wt.add_sources(c.org_id, name, body.sources, models=body.models, created_by=c.principal)}
+        made = wt.add_sources(c.org_id, name, body.sources, models=body.models, created_by=c.principal)
+    if made["gated"]:  # its silver has to come through a card, and the card is made from the draft
+        made["draft_job"] = JobStore().enqueue(c.org_id, name, "silver_draft", c.principal, {})
+    return made
 
 
 @router.get("/workspaces/{name}/drift")

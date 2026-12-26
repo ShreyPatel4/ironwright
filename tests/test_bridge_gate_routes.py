@@ -947,3 +947,67 @@ def test_a_decision_is_not_recorded_when_nothing_could_resume_the_run(client):
     r = decide(client, admin, card)
     assert r.status_code == 422 and "silver draft" in r.json()["detail"]
     assert client.get(f"{base()}/cards/{out['card_id']}", headers=bearer(owner)).json()["decision"] is None
+
+
+# ---------------------------------------------------------------- "Add a source" is not a way around the card
+
+PEOPLE = b"person_id,holder_name\nH-1,Ana Reyes\nH-2,Bo Lind\nH-3,Cy Marsh\n"
+RAW_SILVER = {"silver": {"people.sql": "select person_id, holder_name from bronze_people"}}
+
+
+def _add_people(c, who, models=RAW_SILVER):
+    up = c.post("/uploads", headers=bearer(who), files=[("files", ("people.csv", PEOPLE, "text/csv"))]).json()
+    src = {"name": "people", "upload": f"{up['id']}/people.csv", "format": "csv",
+           "layout": {"delimiter": ",", "header": True, "encoding": "utf-8"},
+           "columns": [{"name": "person_id", "type": "string", "key": True}, {"name": "holder_name", "type": "string"}]}
+    return c.post(f"/workspaces/{SLUG}/sources", headers=bearer(who),
+                  json={"from_upload": up["id"], "sources": [src], "models": models})
+
+
+def _promote_once(c, owner, admin):
+    assert decide(c, admin, _card(c, owner, start_run(c, owner))).json()["run"]["state"] == "observed"
+
+
+def test_a_new_source_brings_no_silver_past_the_gate(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    _promote_once(client, owner, bo)
+    live = digest(d / "models")
+
+    r = _add_people(client, bo)
+    assert r.status_code == 201, r.text
+    assert digest(d / "models") == live
+    assert r.json()["gated"] is True and r.json()["not_written"] == ["silver.people"]
+    assert "people" in [s["name"] for s in yaml.safe_load((d / "workspace.yaml").read_text())["sources"]]
+
+    # The way in is the card: the route queued the draft, a run carries it, a second admin approves.
+    Worker(JobStore()).run_once(r.json()["draft_job"])
+    assert digest(d / "models") == live
+    card = _card(client, bo, start_run(client, bo))
+    assert "people" in card["tables"] and "Ana Reyes" not in str(card["samples"])
+    assert decide(client, bo, card).status_code == 422
+    assert digest(d / "models") == live
+    assert decide(client, owner, card).json()["run"]["state"] == "observed"
+    assert list((d / "models" / "silver").glob("*people.sql"))
+
+
+def test_new_gold_sql_cannot_read_raw_names_past_the_gate_either(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    _promote_once(client, owner, bo)
+    live = digest(d / "models")
+    r = _add_people(client, bo, {"gold": {"names.sql": "select holder_name from bronze_people"}})
+    assert r.status_code == 201 and digest(d / "models") == live
+    assert r.json()["not_written"] == ["gold.names"]
+
+
+def test_before_any_approval_a_new_source_brings_its_silver(client):
+    """A run that only waits has promoted nothing, so the workspace works as it did."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner)
+    start_run(client, owner)
+    r = _add_people(client, owner)
+    assert r.status_code == 201 and r.json()["gated"] is False and "draft_job" not in r.json()
+    assert (d / "models" / "silver" / "people.sql").read_text() == RAW_SILVER["silver"]["people.sql"]

@@ -235,7 +235,9 @@ function AddDataset({ ws, onAdded }) {
   const [draft, setDraft] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
+  const [redraftId, setRedraftId] = useState(null); // set when a person has to approve the new silver
   const { job, log, err: pollErr } = useJob(jobId);
+  const { job: redraft, err: redraftErr } = useJob(redraftId);
 
   useEffect(() => {
     if (job?.state !== "succeeded" || !uploadId) return;
@@ -243,7 +245,7 @@ function AddDataset({ ws, onAdded }) {
   }, [job?.state, uploadId]);
 
   async function send() {
-    setBusy(true); setErr(null); setDraft(null);
+    setBusy(true); setErr(null); setDraft(null); setRedraftId(null);
     try {
       const made = await api.upload(files);
       setUploadId(made.id);
@@ -257,7 +259,8 @@ function AddDataset({ ws, onAdded }) {
     try {
       const sources = draft.map(({ was: _was, ...s }) => s);
       const silver = Object.fromEntries(sources.map((s) => [`${s.name}.sql`, silverFor(s)]));
-      await api.addSources(ws.name, { from_upload: uploadId, sources, models: { silver } });
+      const made = await api.addSources(ws.name, { from_upload: uploadId, sources, models: { silver } });
+      setRedraftId(made.draft_job ?? null);
       setDraft(null); setJobId(null); setUploadId(null); setFiles([]);
       await onAdded();
     } catch (e) { setErr(e); }
@@ -308,7 +311,16 @@ function AddDataset({ ws, onAdded }) {
             <button className="btn" disabled={busy || badName} onClick={add} type="button">Add to this workspace</button>
           </div>
         )}
-        <Err e={err || pollErr} />
+        {redraftId && (
+          <div aria-label="new silver waits for approval" role="region" style={{ marginTop: 10 }}>
+            <p className="note" style={{ margin: "0 0 6px" }}>The source is added. A person approved the live silver
+              here, so nothing from this file goes into silver without a card. I am drafting it now. When the
+              draft is ready, start a run on the Run board, and a second admin approves it.</p>
+            <JobState job={redraft} />
+            {redraft?.error && <Err e={redraft.error} />}
+          </div>
+        )}
+        <Err e={err || pollErr || redraftErr} />
       </Panel>
     </section>
   );

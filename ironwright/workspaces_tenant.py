@@ -831,10 +831,14 @@ def update_source_spec(org_id: str, slug: str, source: str, *, columns: Any = No
     return latest
 
 
-def add_sources(org_id: str, slug: str, sources: Any, *, models: Any = None, created_by: str = "") -> list[dict[str, Any]]:
+def add_sources(org_id: str, slug: str, sources: Any, *, models: Any = None, created_by: str = "") -> dict[str, Any]:
     """Another dataset for a workspace that already exists. Each source starts at version 1
     and nothing the workspace already reads changes. The whole spec validates first, so a
-    refusal leaves no trace. Two model files can spell one table, so a clash goes by table."""
+    refusal leaves no trace. Two model files can spell one table, so a clash goes by table.
+
+    Once a person approved live models at the gate, no SQL goes live from here. The source
+    is added, `not_written` names the tables that were sent, and a bridge run drafts them."""
+    from .bridge.gate_routes import has_promoted, layer_lock
     d = _existing(org_id, slug)
     _ensure_versions(org_id, d)
     raws = [_mapping(s, "sources") for s in _listing(sources, "sources")]
@@ -853,10 +857,13 @@ def add_sources(org_id: str, slug: str, sources: Any, *, models: Any = None, cre
                   for layer in {*existing, *(models or {})}}
         spec["sources"] = [*(spec.get("sources") or []), *raws]
         _normalize(org_id, spec, merged)
-        for layer, files in (models or {}).items():
-            folder = private_dir(d / "models" / layer)
-            for name, sql in files.items():
-                write_private(folder / name, sql)
+        with layer_lock(d):  # a promotion between the question and the write would be missed
+            # Any layer: new gold SQL could read raw bronze and pass by the approved silver.
+            gated = any(has_promoted(d, layer) for layer in MODEL_LAYERS)
+            for layer, files in ({} if gated else models or {}).items():
+                folder = private_dir(d / "models" / layer)
+                for name, sql in files.items():
+                    write_private(folder / name, sql)
         _replace(d / "workspace.yaml", yaml.safe_dump(spec, sort_keys=False))
         out = []
         for raw in raws:
@@ -865,7 +872,7 @@ def add_sources(org_id: str, slug: str, sources: Any, *, models: Any = None, cre
             record["created_by"] = created_by
             _save_version(d, raw["name"], record)
             out.append({"source": raw["name"], "version": record["version"], "upload": record["upload"]})
-    return out
+    return {"sources": out, "gated": gated, "not_written": sorted(_models(models)) if gated else []}
 
 
 def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
