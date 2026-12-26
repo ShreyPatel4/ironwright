@@ -69,6 +69,10 @@ def derive_verification(pack: Any) -> dict[str, Any]:
 
 def validate_params(kind: str, params: dict[str, Any]) -> None:
     """Refuse at the door what could only fail later. Raises ValueError."""
+    if kind == "silver_draft":
+        only = params.get("sources")
+        if only is not None and not (isinstance(only, list) and all(isinstance(s, str) for s in only)):
+            raise ValueError("sources must be a list of names")
     if kind != "run":
         return
     stages = params.get("stages")
@@ -197,7 +201,7 @@ def silver_draft(ctx: JobCtx, workspace: str, params: dict[str, Any], log: Calla
     if not pack.is_tenant:
         raise JobError(f"{workspace} is a demo pack and ships its own models")
     ctx.check_cancel()
-    return drafter.redraft(ctx.org_id, workspace, log, by=ctx.principal)
+    return drafter.redraft(ctx.org_id, workspace, log, by=ctx.principal, only=params.get("sources"))
 
 
 @job("ontology_propose")
