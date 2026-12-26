@@ -22,7 +22,7 @@ from .. import auth
 from .. import workspaces_tenant as wt
 from ..config import private_dir
 from ..ingest import silver_draft as sd
-from ..legacy import IngestError, read_upload
+from ..legacy import IngestError, read_upload, reading
 from ..packs import list_packs
 from ..tenancy.models import Ctx, at_least
 from ..tenancy.service import role_in
@@ -35,6 +35,8 @@ NO_CARD = "no such card"
 NO_PERMIT = ("this workspace's policy does not let the agent promote into {layer}, so I recorded nothing. "
              "The card still waits here. Permit it on the Run board first. The rule is action:bridge.promote.{layer} "
              "for {agent}")
+READ_AGAIN = ("how {sources} is read changed after this card was made, so an approval would not let it run. "
+              "Reject it with a reason, and the agent drafts again")
 GONE = "the person who asked for this change can no longer ask for one in your org, so it cannot be approved"
 TRY_AGAIN = "your approval is kept, and the promotion did not finish. Open the card and try again"
 NOT_HERE = "the bridge runs on a workspace built from your own uploads"
@@ -232,7 +234,7 @@ def _decide(name: str, card_id: str, body: DecideBody, c: Ctx) -> dict[str, Any]
     run = store.run(card["run_id"])
     sup = _supervisor(c, name, store, run["sample_rows"], run)
     if body.decision == "approve":
-        _could_promote(c, card, run, sup)
+        _could_promote(c, name, card, run, sup)
     elif gate.unfinished(card, run):
         now = card, sup.live_models(run["layer"]), run["change"]["models"]
         # Only when a retry can finish it. Otherwise the card would refuse both answers.
@@ -246,7 +248,7 @@ def _decide(name: str, card_id: str, body: DecideBody, c: Ctx) -> dict[str, Any]
     return {"decision": rec, "run": _resume(sup, store, card["run_id"])}
 
 
-def _could_promote(c: Ctx, card: dict[str, Any], run: dict[str, Any], sup: supervisor.Supervisor) -> None:
+def _could_promote(c: Ctx, name: str, card: dict[str, Any], run: dict[str, Any], sup: supervisor.Supervisor) -> None:
     """Everything that would refuse the promotion anyway, asked before an approval is spent."""
     if not gate.permit(run, sup.policy).allowed:
         raise HTTPException(422, NO_PERMIT.format(layer=run["layer"], agent=run["agent"]))
@@ -256,6 +258,14 @@ def _could_promote(c: Ctx, card: dict[str, Any], run: dict[str, Any], sup: super
             raise HTTPException(422, GONE)
     if gate.moved(card, sup.live_models(run["layer"]), run["change"]["models"]):
         raise HTTPException(422, gate.STALE)
+    # Only before it is signed: a promotion that did not finish must stay possible to finish,
+    # and a run checks the reading again anyway.
+    if card.get("decision") is None:
+        drafted = run["change"].get("reads") or {}
+        now = {s["name"]: reading(s) for s in wt.load_workspace(c.org_id, name).spec["sources"]}
+        other = sorted(s for s, r in drafted.items() if now.get(s) != r)
+        if other:
+            raise HTTPException(422, READ_AGAIN.format(sources=", ".join(other)))
 
 
 def _resume(sup: supervisor.Supervisor, store: gate.BridgeStore, run_id: str) -> dict[str, Any]:

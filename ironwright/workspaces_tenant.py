@@ -53,7 +53,7 @@ from .config import (
     write_private,
 )
 from .ingest import drift
-from .legacy import UPLOAD_ENCODINGS, read_source
+from .legacy import UPLOAD_ENCODINGS, read_source, reading
 from .packs import Pack
 from .quality import STRUCTURAL
 from .sqlguard import SqlRejected, guard_select
@@ -86,6 +86,10 @@ class NoSuchSource(WorkspaceError):
 
 class DriftBlocked(WorkspaceError):
     """The latest version cannot run until the spec or the file changes."""
+
+
+class NotApproved(WorkspaceError):
+    """A source is read in a way nobody approved its live model for."""
 
 
 def _bad(msg: str) -> WorkspaceError:
@@ -875,6 +879,36 @@ def add_sources(org_id: str, slug: str, sources: Any, *, models: Any = None, cre
     return {"sources": out, "gated": gated, "not_written": sorted(_models(models)) if gated else []}
 
 
+NOT_AS_APPROVED = ("source {source}: how its file is read changed after a person approved its live model, so a "
+                   "column can now hold something the approved model does not mask. Start a run on the Run board, "
+                   "have a second admin approve its card, then run again. Or put the old layout back.")
+
+
+def _held(d: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
+    """{source: why} for each source no run may load yet. It compares with what was approved and
+    not with the last layout: a drop and a later add would each look harmless."""
+    from .bridge import gate
+    if not (d / "bridge").is_dir():
+        return {}
+    try:
+        approved = gate.approved_reads(gate.BridgeStore(d / "bridge"))
+    except (ValueError, KeyError, TypeError) as e:
+        raise NotApproved("the record of what was approved cannot be read, so I load nothing") from e
+    changed = gate.reads_changed(approved, {s["name"]: reading(s) for s in sources})
+    return {s: NOT_AS_APPROVED.format(source=s) for s in changed}
+
+
+def _gate_reading(d: Path, pack: Pack) -> None:
+    """Also pins the models this run executes. A promotion while it runs would pair new SQL
+    with files read the old way, and nobody approved that pair."""
+    from .bridge.gate_routes import layer_lock
+    with layer_lock(d):
+        held = _held(d, pack.spec["sources"])
+        pack.pinned_models = {layer: pack.models(layer) for layer in MODEL_LAYERS}
+    if held:
+        raise NotApproved(" ".join(held.values()))
+
+
 def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
     """The latest report per source, and every item that touches the accepted ontology.
     Impact is worked out on read, because an ontology can be accepted after the upload."""
@@ -882,6 +916,7 @@ def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
     _ensure_versions(org_id, d)
     ontology, models = _impact_inputs(d)
     sources, impact = {}, []
+    held = _held(d, load_workspace(org_id, slug).spec["sources"])
     for raw in _spec_of(d).get("sources") or []:
         latest = _read_versions(d, raw["name"])[-1]
         report = latest["drift"]
@@ -889,7 +924,7 @@ def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
             report = _assess(org_id, d, raw["name"], latest["source"], latest["upload"], latest["version"],
                              _read_versions(d, raw["name"]))
         report = drift.annotate(report, ontology, models)
-        sources[raw["name"]] = report
+        sources[raw["name"]] = {**report, "held": held.get(raw["name"])}
         impact += [{"source": raw["name"], "version": latest["version"], "kind": i["kind"], "column": i["column"],
                     "severity": i["severity"], "ontology": i["ontology"]} for i in report["items"] if i["ontology"]]
     return {"sources": sources, "ontology_impact": impact}
@@ -1087,6 +1122,7 @@ def run_workspace(org_id: str, slug: str, mode: str = "append") -> dict[str, Any
     d = _existing(org_id, slug)
     _ensure_versions(org_id, d)
     pack = load_workspace(org_id, slug)
+    _gate_reading(d, pack)
     _gate_drift(org_id, d, pack)
     tracer = Tracer(pack.paths.ensure().traces)
     args = argparse.Namespace(seed=None, limit=None, web_dir=None)

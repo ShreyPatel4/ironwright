@@ -132,6 +132,8 @@ class Change:
     note: str = ""
     # Who changed the choices behind this draft after the requester asked for it.
     chosen_by: list[str] = field(default_factory=list)
+    # {source: how its file becomes columns} for each source these models read. See legacy.reading.
+    reads: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -142,8 +144,8 @@ class Change:
 
     def content_hash(self) -> str:
         """What an approval signs. The note is narration, so it is left out.
-        So is an empty chosen_by, or a card from before that field would no longer match."""
-        body = {k: v for k, v in self.to_dict().items() if k != "note" and (k != "chosen_by" or v)}
+        So are an empty chosen_by and reads, or a card from before those fields would no longer match."""
+        body = {k: v for k, v in self.to_dict().items() if k != "note" and (k not in ("chosen_by", "reads") or v)}
         return hashlib.sha256(_j(body).encode()).hexdigest()
 
     def tables(self) -> list[str]:
@@ -583,6 +585,23 @@ def moved(card: dict[str, Any], live: dict[str, str], models: dict[str, str]) ->
     return any(now[t] not in (was.get(t), new[t]) for t in now)
 
 
+def approved_reads(store: BridgeStore) -> dict[str, dict[str, Any] | None]:
+    """{source: the reading a person approved its live model for}, from the promotions in the order
+    they happened. None where a promotion from before readings were kept built that table."""
+    out: dict[str, dict[str, Any] | None] = {}
+    for row in store._lines("idempotency.jsonl"):
+        if row["key"].startswith("promote:"):
+            done = row["result"]
+            out.update(done["reads"] if "reads" in done else {model_table(f): None for f in done["files"]})
+    return out
+
+
+def reads_changed(approved: dict[str, dict[str, Any] | None], reads: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """{source: {was, now}} for each source with an approved model that is now read another way."""
+    return {s: {"was": approved[s], "now": now} for s, now in sorted(reads.items())
+            if s in approved and approved[s] != now}
+
+
 def package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[str, Any],
                  live_models: dict[str, str], pii: dict[str, str], actor: str = "agent:supervisor") -> dict[str, Any]:
     with store.locked():
@@ -613,6 +632,7 @@ def _package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[
             "content_hash": run["content_hash"], "tables": run["tables"],
             "diff": _diff(live_models, change["models"]),
             "base": _base(live_models, change["models"]),
+            "reads_changed": reads_changed(approved_reads(store), change.get("reads") or {}),
             "samples": staged.samples(pii),
             "staged": {"schema": staged.schema, "inputs": staged.inputs, "tables": staged.tables,
                        "errors": staged.errors},
@@ -870,7 +890,8 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
                           content_hash=change.content_hash(), files=sorted(change.models), outbox=ob["id"],
                           evidence=ev.get("evidence", []))
         result = {"status": "promoted", "steps": steps, "run_id": run_id, "approved_by": d["by"],
-                  "files": sorted(change.models), "audit_seq": row["seq"], "outbox": ob["id"]}
+                  "files": sorted(change.models), "audit_seq": row["seq"], "outbox": ob["id"],
+                  "reads": change.reads}
         store.remember(key, result)
         transition(store, run_id, State.PROMOTED, actor=actor, approved_by=d["by"])
         sp.set(status="promoted")

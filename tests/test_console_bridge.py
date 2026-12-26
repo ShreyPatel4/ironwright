@@ -202,3 +202,37 @@ def test_a_new_dataset_waits_for_a_card_once_silver_was_approved(browser, hosted
     waiting.wait_for()
     assert "people" in waiting.inner_text() and "Ana Reyes" not in waiting.inner_text()
     page.context.close()
+
+
+def test_a_file_read_another_way_waits_for_a_card_that_shows_it(browser, hosted):  # noqa: F811
+    owner = signup(hosted, "ann")
+    admin = admin_of(hosted, owner)
+    title = workspace(hosted, owner)
+    permit(hosted, owner)
+    at = f"{hosted}/workspaces/{SLUG}"
+    run = httpx.post(f"{at}/bridge/runs", headers=h(owner), json={}, timeout=60).json()
+    card = httpx.get(f"{at}/bridge/cards/{run['card_id']}", headers=h(owner), timeout=30).json()
+    done = httpx.post(f"{at}/bridge/cards/{run['card_id']}/decide", headers=h(admin), timeout=60,
+                      json={"decision": "approve", "content_hash": card["content_hash"], "reason": ""})
+    assert done.json()["run"]["state"] == "observed", done.text
+    r = httpx.post(f"{at}/sources/claims/spec", headers=h(admin), timeout=30,
+                   json={"layout": {"delimiter": ",", "header": False, "encoding": "utf-8"}})
+    assert r.status_code == 200, r.text
+
+    page = open_console(browser, hosted, owner)
+    page.locator(".card", has_text=title).first.click()
+    view(page, "Sources")
+    source = page.get_by_role("region", name="source claims")
+    source.get_by_text("waits for approval").wait_for()
+    assert page.get_by_role("button", name="Run the pipeline").is_disabled()
+    assert page.get_by_role("region", name="source policies").get_by_text("waits for approval").count() == 0
+
+    view(page, "Run board")
+    page.get_by_role("button", name="Draft silver from the silver draft").click()
+    read = page.get_by_role("region", name="how the files are read")
+    read.wait_for()
+    said = read.inner_text()
+    assert "claims" in said and "policies" not in said
+    assert [read.locator("tr", has_text="header").first.locator("td").nth(i).inner_text() for i in (1, 2)] == ["true", "false"]
+    assert "position 1" in said and "delimiter" not in said
+    page.context.close()
