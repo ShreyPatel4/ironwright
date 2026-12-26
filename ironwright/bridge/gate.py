@@ -589,10 +589,25 @@ def moved(card: dict[str, Any], live: dict[str, str], models: dict[str, str]) ->
     return any(now[t] not in (was.get(t), new[t]) for t in now)
 
 
+NO_LEDGER = "the record of what was approved cannot be read, so I change nothing and load nothing"
+
+
 def approved_reads(store: BridgeStore) -> dict[str, dict[str, Any] | None]:
     """{source: the reading a person approved its live model for}, from the promotions in the order
-    they happened. None where a model went live and no reading is on record for it: a promotion
-    from before readings were kept, one whose row is gone, or one that died after its write."""
+    they happened. None where a model went live and no reading is on record for it: a card or a
+    promotion from before readings were kept, or a promotion whose row is gone."""
+    return _promotions(store)[0]
+
+
+def _promotions(store: BridgeStore) -> tuple[dict[str, dict[str, Any] | None], dict[str, float]]:
+    """(the approved readings, when each source was last promoted)."""
+    try:
+        return _read_promotions(store)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise GateError(NO_LEDGER) from e
+
+
+def _read_promotions(store: BridgeStore) -> tuple[dict[str, dict[str, Any] | None], dict[str, float]]:
     out: dict[str, dict[str, Any] | None] = {}
     last: dict[str, float] = {}     # when each source was last promoted with a row to show for it
     runs = {r["run_id"]: r for r in store.runs()}
@@ -605,7 +620,7 @@ def approved_reads(store: BridgeStore) -> dict[str, dict[str, Any] | None]:
         if row["key"].startswith("promote:"):
             done = row["result"]
             promoted.add(done["run_id"])
-            reads = done["reads"] if "reads" in done else dict.fromkeys(map(model_table, done["files"]))
+            reads = {**dict.fromkeys(map(model_table, done["files"])), **(done.get("reads") or {})}
             out.update(reads)
             # No time means it is live and died before its run said so, so it is the newest.
             at = live_since(runs[done["run_id"]]) if done["run_id"] in runs else None
@@ -614,7 +629,7 @@ def approved_reads(store: BridgeStore) -> dict[str, dict[str, Any] | None]:
         at = live_since(run)
         if run["run_id"] not in promoted and at is not None:
             out.update({t: None for t in run["tables"] if last.get(t, 0) < at})
-    return out
+    return out, last
 
 
 def _read_base(approved: dict[str, dict[str, Any] | None], reads: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -629,12 +644,15 @@ def reading_moved(store: BridgeStore, card: dict[str, Any], reads: dict[str, dic
 
 
 def half_live(store: BridgeStore, live: Callable[[str], dict[str, str]]) -> set[str]:
-    """The sources of an approved change that wrote its models and died before its row."""
+    """The sources of an approved change that wrote its models and died before its row. A later
+    promotion of the same source settles it, so a card nobody can finish holds nothing for good."""
     out: set[str] = set()
+    _, last = _promotions(store)
     for run in store.runs():
         if run["state"] == State.APPROVED and not store.idempotent(f"promote:{run['run_id']}:{run['content_hash']}"):
             if partly_live(store.card(run["card_id"]), live(run["layer"]), run["change"]["models"]):
-                out |= set(run["change"].get("reads") or run["tables"])
+                since = max(h["ts"] for h in run["history"] if h["to"] == State.APPROVED)
+                out |= {s for s in run["change"].get("reads") or run["tables"] if last.get(s, 0) < since}
     return out
 
 

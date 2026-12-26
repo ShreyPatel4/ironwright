@@ -215,7 +215,7 @@ def test_a_record_that_cannot_be_read_loads_nothing(client):  # noqa: F811
     owner, _, d = approved(client, "csv")
     (d / "bridge" / "idempotency.jsonl").write_text("{oops\n")
     done = job(client, owner, "run")
-    assert done["state"] == "failed" and "cannot be read, so I load nothing" in json.dumps(done["error"])
+    assert done["state"] == "failed" and "cannot be read, so I change nothing" in json.dumps(done["error"])
 
 
 def test_a_run_keeps_the_models_it_was_checked_with(client, monkeypatch):  # noqa: F811
@@ -480,3 +480,70 @@ def test_damaged_cards_are_said_and_load_nothing(client, monkeypatch):  # noqa: 
     for bad in ("{oops\n", ""):
         (d / "bridge" / "cards.jsonl").write_text(bad)
         assert "cannot be read" in held(client, owner)
+
+
+def test_a_card_from_before_readings_were_kept_protects_nothing_by_itself(client):  # noqa: F811
+    """It still matches its hash, so it can be approved. Its source then has no reading on record."""
+    owner, bo, d = approved(client, "fixed_width")
+    store = gate.BridgeStore(d / "bridge")
+    (d / "bridge" / "idempotency.jsonl").unlink()
+    old = _card(client, owner, start_run(client, owner))
+    run = store.run(old["run_id"])
+    run["change"].pop("reads")
+    run["content_hash"] = run["evaluation"]["content_hash"] = gate.Change.from_dict(run["change"]).content_hash()
+    store.put_run(run)
+    old = {k: v for k, v in old.items() if k not in ("read_base", "reads_changed", "unfinished", "permit")}
+    old["content_hash"] = run["content_hash"]
+    store.append_card(old)
+    assert decide(client, bo, old).json()["run"]["state"] == "observed"
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    assert "no record" in held(client, bo) and job(client, bo, "run")["state"] == "failed"
+    assert not any(t.startswith("Person") for t in towns(owner))
+
+
+def test_a_newer_promotion_settles_one_nobody_can_finish(client, monkeypatch):  # noqa: F811
+    """Bo asked, the promotion died after its write, and Bo left. That card refuses both answers."""
+    from ironwright.bridge import gate_routes
+    owner, bo, _ = mail_approved(client)
+    cy = join_as(client, owner, "cy", "admin")
+    card = moved_card(client, bo)
+    with monkeypatch.context() as m:
+        m.setattr(gate.BridgeStore, "append_outbox", lambda *_: (_ for _ in ()).throw(OSError(28, "disk full")))
+        decide(client, owner, card)
+    real = gate_routes.role_in
+    monkeypatch.setattr(gate_routes, "role_in", lambda who, org: None if who == bo["user_id"] else real(who, org))
+    assert decide(client, owner, card).status_code == 422 and "did not finish" in held(client, owner)
+    fresh = _card(client, owner, start_run(client, owner))
+    assert decide(client, cy, fresh).json()["run"]["state"] == "observed"
+    assert held(client, owner) is None and job(client, owner, "run")["state"] == "succeeded" and not leaked(owner)
+
+
+def test_the_run_board_says_when_the_record_is_damaged(client):  # noqa: F811
+    owner, bo, d = approved(client, "csv")
+    card = _card(client, owner, start_run(client, owner))
+    (d / "bridge" / "idempotency.jsonl").write_text("{oops\n")
+    answers = [decide(client, bo, card), decide(client, bo, card, "reject", reason="x"),
+               client.post(f"{base()}/runs", headers=bearer(owner), json={})]
+    assert all(r.status_code == 422 and "cannot be read" in r.json()["detail"] for r in answers)
+
+
+def test_two_cards_that_both_move_it_the_same_way(client):  # noqa: F811
+    owner, bo, _ = approved(client, "fixed_width")
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    for card in [_card(client, bo, start_run(client, bo)) for _ in range(2)]:
+        assert decide(client, owner, card).json()["run"]["state"] == "observed"
+
+
+def test_before_any_approval_one_card_still_stops_another_reading(client):  # noqa: F811
+    owner, bo, d = approved(client, "fixed_width")
+    for f in ("runs", "cards.jsonl", "idempotency.jsonl"):  # as if nothing had been promoted here
+        path = d / "bridge" / f
+        [p.unlink() for p in path.iterdir()] if path.is_dir() else path.unlink()
+    first = _card(client, owner, start_run(client, owner))
+    respec(client, bo, shape("fixed_width", SWAPPED))
+    second = _card(client, bo, start_run(client, bo))
+    assert first["read_base"] == second["read_base"] == {}
+    assert decide(client, owner, second).json()["run"]["state"] == "observed"
+    respec(client, bo, shape("fixed_width"))
+    r = decide(client, bo, first)
+    assert r.status_code == 422 and "would undo it" in r.json()["detail"]

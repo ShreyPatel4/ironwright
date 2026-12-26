@@ -891,17 +891,14 @@ WAY_OUT = ("Whoever changed it starts a run on the Run board, and another admin 
            "If the card does not show this source, draft its silver again first.")
 
 
-NO_LEDGER = "the record of what was approved cannot be read, so I load nothing"
-
-
 def _approved(d: Path) -> dict[str, dict[str, Any] | None]:
     from .bridge import gate
     if not (d / "bridge").is_dir():
         return {}
     try:
         return gate.approved_reads(gate.BridgeStore(d / "bridge"))
-    except (ValueError, KeyError, TypeError, AttributeError) as e:
-        raise NotApproved(NO_LEDGER) from e
+    except gate.GateError as e:
+        raise NotApproved(str(e)) from e
 
 
 def _held(d: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
@@ -917,7 +914,7 @@ def _held(d: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
         try:
             half = gate.half_live(gate.BridgeStore(d / "bridge"), lambda layer: models.get(layer, {}))
         except (ValueError, KeyError, TypeError, AttributeError, gate.GateError) as e:
-            raise NotApproved(NO_LEDGER) from e
+            raise NotApproved(gate.NO_LEDGER) from e
         out |= {s["name"]: NOT_FINISHED.format(source=s["name"]) for s in sources if s["name"] in half}
     return out
 

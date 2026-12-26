@@ -120,7 +120,11 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
         return {p.name: p.read_text() for p in sorted(folder.glob("*.sql"))} if folder.is_dir() else {}
 
     by = (run or {}).get("requested_by") or c.principal
-    moved = gate.reads_changed(gate.approved_reads(store), {s["name"]: reading(s) for s in spec["sources"]})
+    try:
+        approved = gate.approved_reads(store)
+    except gate.GateError as e:
+        raise HTTPException(422, str(e)) from e
+    moved = gate.reads_changed(approved, {s["name"]: reading(s) for s in spec["sources"]})
     # Whoever moved the names since the approval may ask for the card and never approve it.
     authors = {who for s, r in moved.items() for who in sd.movers(saved, s, r["was"], r["now"])} - {by}
     return supervisor.Supervisor(store, agent, bronze, policy=pack.policies, writer=_writer(d),
