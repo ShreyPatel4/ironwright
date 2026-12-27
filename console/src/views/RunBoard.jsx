@@ -16,6 +16,19 @@ const GATE_DETAIL = {
     g.unmasked.length ? `unmasked ${g.unmasked.join(", ")}` : null].filter(Boolean).join(". "),
 };
 
+// One row per thing that differs. A fixed width field is a place in the line, and a file
+// without a header takes its names by position.
+function readingRows({ was, now }) {
+  const flat = (r) => Object.fromEntries(Object.entries(r ?? {}).flatMap(([k, v]) => {
+    if (k === "fields") return v.map((f) => [`column ${f.name}`, `from ${f.start}, ${f.width} wide`]);
+    if (k === "names") return v.map((n, i) => [`column ${n}`, `position ${i + 1}`]);
+    return [[k, k === "delimiter" ? JSON.stringify(v) : String(v)]];
+  }));
+  const [a, b] = [flat(was), flat(now)];
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k])
+    .map((k) => [k, a[k] ?? (was ? "not there" : "not on record"), b[k] ?? "not there"]);
+}
+
 function Pass({ ok }) {
   return <span className={`badge ${ok ? "ok" : "bad"}`}>{ok ? "pass" : "fail"}</span>;
 }
@@ -93,8 +106,8 @@ function Card({ ws, card, onDecided }) {
       </p>
       {card.note && <p className="note">{card.note}</p>}
       {(card.chosen_by ?? []).length > 0 && (
-        <p className="note">What this draft is made from changed after it was asked for. {card.chosen_by.includes("unknown")
-          ? "I have no record of who changed it, so nobody can approve it. Start a new run."
+        <p className="note">What this draft is made from changed after it was asked for, or since the last approval. {card.chosen_by.includes("unknown")
+          ? "I have no record of who changed it, so nobody can approve it. Start a new run. If the new card says the same, put the approved layout back and change it again."
           : <>These people changed it and cannot approve it: <span className="mono">{card.chosen_by.join(", ")}</span>.</>}</p>)}
 
       <h3>Scores</h3>
@@ -123,6 +136,19 @@ function Card({ ws, card, onDecided }) {
       <h3>Diff</h3>
       {Object.keys(card.diff).length === 0 ? <p className="note">No change to the live models.</p> :
         Object.entries(card.diff).map(([f, d]) => <pre className="mono" key={f}>{d}</pre>)}
+
+      {Object.keys(card.reads_changed ?? {}).length > 0 && (
+        <section aria-label="how the files are read">
+          <h3>How the files are read</h3>
+          <p className="note">This changed since a person last approved these tables. The SQL can stay the same and
+            still read something else, so check that each column holds what its name says.</p>
+          {Object.entries(card.reads_changed).map(([s, r]) => (
+            <div key={s}>
+              <p className="note mono">{s}</p>
+              <Rows columns={["what", "approved", "this change"]} rows={readingRows(r)} />
+            </div>))}
+        </section>
+      )}
 
       <h3>Before and after, on the sample</h3>
       <p className="note">Columns I tagged as personal data show as [masked] here, whatever the change does. I tag by

@@ -36,6 +36,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from ..legacy import reading
 from . import evaluate as ev
 from . import gate
 from .gate import BridgeStore, Change, GateError, State
@@ -343,11 +344,13 @@ class SilverBuilder:
             table, _, col = ref.partition(".")
             self.mask.add((table, col))
         specs = {s["name"]: s for s in self.workspace["sources"]}
-        models, contract, tests, dq, masking = {}, {}, [], [], {}
+        models, contract, tests, dq, masking, reads = {}, {}, [], [], {}, {}
         drafted = {s["file"]: s for s in self.made["sources"] if "error" not in s}
         for file_name, sql in sorted(self.files.items()):
             table = gate.model_table(file_name)
             src = drafted.get(file_name, {})
+            if src.get("name") in specs:
+                reads[src["name"]] = reading(specs[src["name"]])
             renames = self.renames.get(src.get("name", ""), {})
             spec_cols = {c["name"]: c for c in specs.get(src.get("name", ""), {}).get("columns", [])}
             cols = [(renames.get(p["name"], p["name"]), spec_cols.get(p["name"], {}).get("type"))
@@ -366,7 +369,7 @@ class SilverBuilder:
                 dq.append({"table": table, "column": key, "check": "not_null"})
         note = f"attempt {attempt}" + (f", hashing {', '.join(f'{t}.{c}' for t, c in sorted(self.mask))}"
                                        if self.mask else "")
-        return Change(layer="silver", models=models, contract=contract, tests=tests, dq=dq, masking=masking,
+        return Change(layer="silver", models=models, contract=contract, tests=tests, dq=dq, masking=masking, reads=reads,
                       purpose=self.purpose, note=note)
 
 

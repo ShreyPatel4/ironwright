@@ -166,3 +166,75 @@ def test_an_approval_that_did_not_finish_can_be_tried_again_on_screen(browser, h
     card.get_by_role("button", name="Try again").click()
     page.get_by_text("is observed").wait_for()
     page.context.close()
+
+
+def test_a_new_dataset_waits_for_a_card_once_silver_was_approved(browser, hosted, tmp_path):  # noqa: F811
+    owner = signup(hosted, "ann")
+    admin = admin_of(hosted, owner)
+    title = workspace(hosted, owner)
+    permit(hosted, owner)
+    run = httpx.post(f"{hosted}/workspaces/{SLUG}/bridge/runs", headers=h(owner), json={}, timeout=60).json()
+    card = httpx.get(f"{hosted}/workspaces/{SLUG}/bridge/cards/{run['card_id']}", headers=h(owner), timeout=30).json()
+    done = httpx.post(f"{hosted}/workspaces/{SLUG}/bridge/cards/{run['card_id']}/decide", headers=h(admin), timeout=60,
+                      json={"decision": "approve", "content_hash": card["content_hash"], "reason": ""})
+    assert done.json()["run"]["state"] == "observed", done.text
+    models = wt._existing(owner["org_id"], SLUG) / "models" / "silver"
+    live = {p.name: p.read_text() for p in models.glob("*.sql")}
+
+    people = tmp_path / "people.csv"
+    people.write_text("person_id,holder_name\nH-1,Ana Reyes\nH-2,Bo Lind\n")
+    page = open_console(browser, hosted, owner)
+    page.locator(".card", has_text=title).first.click()
+    view(page, "Sources")
+    add = page.get_by_label("add another dataset")
+    add.get_by_label("Choose files for a new dataset").set_input_files(str(people))
+    add.get_by_role("button", name="Upload and profile").click()
+    add.get_by_role("button", name="Add to this workspace").click()
+    said = page.get_by_role("region", name="new silver waits for approval")
+    said.wait_for()
+    assert "without a card" in said.inner_text()
+    said.get_by_text("succeeded").wait_for()   # the draft the next run carries
+    assert {p.name: p.read_text() for p in models.glob("*.sql")} == live
+
+    view(page, "Run board")
+    page.get_by_role("button", name="Draft silver from the silver draft").click()
+    waiting = page.get_by_role("region", name="approval card")
+    waiting.wait_for()
+    assert "people" in waiting.inner_text() and "Ana Reyes" not in waiting.inner_text()
+    page.context.close()
+
+
+def test_a_file_read_another_way_waits_for_a_card_that_shows_it(browser, hosted):  # noqa: F811
+    owner = signup(hosted, "ann")
+    admin = admin_of(hosted, owner)
+    title = workspace(hosted, owner)
+    permit(hosted, owner)
+    at = f"{hosted}/workspaces/{SLUG}"
+    run = httpx.post(f"{at}/bridge/runs", headers=h(owner), json={}, timeout=60).json()
+    card = httpx.get(f"{at}/bridge/cards/{run['card_id']}", headers=h(owner), timeout=30).json()
+    done = httpx.post(f"{at}/bridge/cards/{run['card_id']}/decide", headers=h(admin), timeout=60,
+                      json={"decision": "approve", "content_hash": card["content_hash"], "reason": ""})
+    assert done.json()["run"]["state"] == "observed", done.text
+    r = httpx.post(f"{at}/sources/claims/spec", headers=h(admin), timeout=30,
+                   json={"layout": {"delimiter": ",", "header": False, "encoding": "utf-8"}})
+    assert r.status_code == 200, r.text
+
+    page = open_console(browser, hosted, owner)
+    page.locator(".card", has_text=title).first.click()
+    view(page, "Sources")
+    source = page.get_by_role("region", name="source claims")
+    source.get_by_text("waits for approval").wait_for()
+    source.get_by_role("button", name="Draft its silver again").click()
+    source.get_by_text("succeeded").wait_for()
+    assert page.get_by_role("button", name="Run the pipeline").is_disabled()
+    assert page.get_by_role("region", name="source policies").get_by_text("waits for approval").count() == 0
+
+    view(page, "Run board")
+    page.get_by_role("button", name="Draft silver from the silver draft").click()
+    read = page.get_by_role("region", name="how the files are read")
+    read.wait_for()
+    said = read.inner_text()
+    assert "claims" in said and "policies" not in said
+    assert [read.locator("tr", has_text="header").first.locator("td").nth(i).inner_text() for i in (1, 2)] == ["true", "false"]
+    assert "position 1" in said and "delimiter" not in said
+    page.context.close()

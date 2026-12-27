@@ -37,6 +37,8 @@ class Pack:
     policies: dict[str, Any]
     usecases: dict[str, Any]
     run_root: Path | None = None
+    # A run that must not see a model change halfway sets this, and models() answers from it.
+    pinned_models: dict[str, list[tuple[str, str]]] | None = None
     paths: PackPaths = field(init=False)
 
     def __post_init__(self) -> None:
@@ -63,6 +65,8 @@ class Pack:
 
     def models(self, layer: str) -> list[tuple[str, str]]:
         """(table_name, sql) for a layer, in file-name order (prefix files with 01_, 02_ to order)."""
+        if self.pinned_models is not None:
+            return self.pinned_models.get(layer, [])
         d = self.dir / "models" / layer
         out = []
         for f in sorted(d.glob("*.sql")):

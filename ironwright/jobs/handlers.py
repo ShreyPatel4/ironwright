@@ -69,6 +69,10 @@ def derive_verification(pack: Any) -> dict[str, Any]:
 
 def validate_params(kind: str, params: dict[str, Any]) -> None:
     """Refuse at the door what could only fail later. Raises ValueError."""
+    if kind == "silver_draft":
+        only = params.get("sources")
+        if only is not None and not (isinstance(only, list) and all(isinstance(s, str) for s in only)):
+            raise ValueError("sources must be a list of names")
     if kind != "run":
         return
     stages = params.get("stages")
@@ -114,6 +118,9 @@ def _run_tenant(ctx: JobCtx, pack: Any, params: dict[str, Any], log: Callable[[s
         report = wt.run_workspace(ctx.org_id, pack.name, mode=mode)
     except wt.DriftBlocked as e:
         log(f"[{pack.name}] stopped by drift")
+        raise JobError(str(e)) from e
+    except wt.NotApproved as e:
+        log(f"[{pack.name}] stopped: a source is not read the way it was approved")
         raise JobError(str(e)) from e
     log(f"[{pack.name}] done in {round(time.perf_counter() - t0, 2)}s, evals passed: {report['passed']}")
     built = pack.paths.reports / "ontology.json"
@@ -197,7 +204,7 @@ def silver_draft(ctx: JobCtx, workspace: str, params: dict[str, Any], log: Calla
     if not pack.is_tenant:
         raise JobError(f"{workspace} is a demo pack and ships its own models")
     ctx.check_cancel()
-    return drafter.redraft(ctx.org_id, workspace, log, by=ctx.principal)
+    return drafter.redraft(ctx.org_id, workspace, log, by=ctx.principal, only=params.get("sources"))
 
 
 @job("ontology_propose")

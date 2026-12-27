@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 from collections.abc import Iterator
 from typing import Annotated, Any
 
@@ -23,6 +24,7 @@ from ..tenancy import Ctx, quotas
 from . import journey_routes, silver_draft, uploads
 
 router = APIRouter()
+log = logging.getLogger("ironwright.ingest")
 CtxDep = Annotated[Ctx, Depends(auth.ctx)]
 # platform_api.NOT_FOUND, which imports this module. The isolation sweep holds them equal.
 NOT_FOUND = "no such resource"
@@ -155,7 +157,15 @@ def add_sources(name: str, body: AddSourcesBody, c: CtxDep) -> dict[str, Any]:
     if not journey_routes._inside_upload({"sources": body.sources}, body.from_upload):
         raise HTTPException(422, "every source has to come from the upload named in from_upload")
     with _answers(), silver_draft.changing_sources(c.org_id, name, c.principal):
-        return {"sources": wt.add_sources(c.org_id, name, body.sources, models=body.models, created_by=c.principal)}
+        made = wt.add_sources(c.org_id, name, body.sources, models=body.models, created_by=c.principal)
+    if made["gated"]:  # its silver has to come through a card, and the card is made from the draft
+        only = [s["source"] for s in made["sources"]]
+        try:
+            made["draft_job"] = JobStore().enqueue(c.org_id, name, "silver_draft", c.principal, {"sources": only})
+        except Exception:  # noqa: BLE001  the source is saved, and an error answer would hide that
+            log.exception("could not queue the silver draft for %s", name)
+            made["draft_job"] = None
+    return made
 
 
 @router.get("/workspaces/{name}/drift")

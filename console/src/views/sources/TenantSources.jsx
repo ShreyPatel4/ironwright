@@ -105,7 +105,14 @@ function SourceCard({ name, ws, role, versions, report, onChanged }) {
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
+  const [redraftId, setRedraftId] = useState(null);
+  const { job: redraft } = useJob(redraftId);
   const latest = versions.at(-1);
+
+  async function draftAgain() {
+    setErr(null); setRedraftId(null);
+    try { setRedraftId((await api.createJob("silver_draft", ws.name, { sources: [name] })).id); } catch (e) { setErr(e); }
+  }
 
   async function send() {
     setBusy(true); setErr(null);
@@ -140,6 +147,19 @@ function SourceCard({ name, ws, role, versions, report, onChanged }) {
           </tbody>
         </table></div>
         {report && <DriftReport name={name} report={report} />}
+        {report?.held && (
+          <>
+            <p style={{ margin: "8px 0 0" }}><span className="badge hold">waits for approval</span> {report.held}</p>
+            {canAdmin(role) && (
+              <div className="row">
+                <button className="btn ghost" disabled={redraftId && !isDone(redraft)} onClick={draftAgain}
+                        type="button">Draft its silver again</button>
+                {redraftId && <JobState job={redraft} />}
+              </div>)}
+            {(redraft?.result?.errors ?? []).map((e) => <Err e={e} key={e} />)}
+            {redraft?.error && <Err e={redraft.error} />}
+          </>
+        )}
         {report?.blocking && canAdmin(role) && (
           <SpecEditor key={`${latest.version}:${report.items.length}`} name={name} onSaved={() => onChanged({})}
                       report={report} shape={latest.source} ws={ws} />
@@ -165,7 +185,7 @@ function SourceCard({ name, ws, role, versions, report, onChanged }) {
   );
 }
 
-function RunPanel({ ws, blocked, jobId, setJobId, onFinished }) {
+function RunPanel({ ws, blocked, held, jobId, setJobId, onFinished }) {
   const { job, log, err: pollErr } = useJob(jobId);
   const [mode, setMode] = useState("append");
   const [busy, setBusy] = useState(false);
@@ -191,11 +211,13 @@ function RunPanel({ ws, blocked, jobId, setJobId, onFinished }) {
               <option value="full">rebuild from every version</option>
             </select>
           </span>
-          <button className="btn" disabled={busy || blocked || (jobId && !done)} onClick={start}
+          <button className="btn" disabled={busy || blocked || held || (jobId && !done)} onClick={start}
                   style={{ alignSelf: "flex-end" }} type="button">Run the pipeline</button>
         </div>
         {blocked && <p className="note" style={{ margin: "8px 0 0" }}>Blocking drift keeps the last good data
           in place, and Ask keeps serving it. Update the spec or upload a corrected file to run.</p>}
+        {held && <p className="note" style={{ margin: "8px 0 0" }}>A source is not read the way it was approved. The last
+          good data stays in place until a second admin approves the change on the Run board.</p>}
         {jobId && (
           <div style={{ marginTop: 10 }}>
             <JobState job={job} />
@@ -235,7 +257,10 @@ function AddDataset({ ws, onAdded }) {
   const [draft, setDraft] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
+  const [waiting, setWaiting] = useState(null); // names of new sources whose silver a person has to approve
+  const [redraftId, setRedraftId] = useState(null);
   const { job, log, err: pollErr } = useJob(jobId);
+  const { job: redraft, err: redraftErr } = useJob(redraftId);
 
   useEffect(() => {
     if (job?.state !== "succeeded" || !uploadId) return;
@@ -243,7 +268,7 @@ function AddDataset({ ws, onAdded }) {
   }, [job?.state, uploadId]);
 
   async function send() {
-    setBusy(true); setErr(null); setDraft(null);
+    setBusy(true); setErr(null); setDraft(null); setWaiting(null); setRedraftId(null);
     try {
       const made = await api.upload(files);
       setUploadId(made.id);
@@ -257,10 +282,17 @@ function AddDataset({ ws, onAdded }) {
     try {
       const sources = draft.map(({ was: _was, ...s }) => s);
       const silver = Object.fromEntries(sources.map((s) => [`${s.name}.sql`, silverFor(s)]));
-      await api.addSources(ws.name, { from_upload: uploadId, sources, models: { silver } });
+      const made = await api.addSources(ws.name, { from_upload: uploadId, sources, models: { silver } });
+      if (made.gated) { setWaiting(made.sources.map((s) => s.source)); setRedraftId(made.draft_job); }
       setDraft(null); setJobId(null); setUploadId(null); setFiles([]);
       await onAdded();
     } catch (e) { setErr(e); }
+    setBusy(false);
+  }
+
+  async function draftAgain() {
+    setBusy(true); setErr(null);
+    try { setRedraftId((await api.createJob("silver_draft", ws.name, { sources: waiting })).id); } catch (e) { setErr(e); }
     setBusy(false);
   }
 
@@ -308,7 +340,20 @@ function AddDataset({ ws, onAdded }) {
             <button className="btn" disabled={busy || badName} onClick={add} type="button">Add to this workspace</button>
           </div>
         )}
-        <Err e={err || pollErr} />
+        {waiting && (
+          <div aria-label="new silver waits for approval" role="region" style={{ marginTop: 10 }}>
+            <p className="note" style={{ margin: "0 0 6px" }}>The source is added. A person approved the live silver
+              here, so nothing from this file goes into silver without a card. It needs a draft first. When the
+              draft is ready, start a run on the Run board, and a second admin approves it.</p>
+            {redraftId && <JobState job={redraft} />}
+            {(!redraftId || ["failed", "cancelled"].includes(redraft?.state)) && (
+              <button className="btn" disabled={busy} onClick={draftAgain} type="button">Draft it</button>
+            )}
+            {(redraft?.result?.errors ?? []).map((e) => <Err e={e} key={e} />)}
+            {redraft?.error && <Err e={redraft.error} />}
+          </div>
+        )}
+        <Err e={err || pollErr || redraftErr} />
       </Panel>
     </section>
   );
@@ -349,6 +394,7 @@ export default function TenantSources({ ws }) {
 
   const names = overview ? Object.keys(overview.sources) : [];
   const blocked = names.some((n) => overview.sources[n].blocking);
+  const held = names.some((n) => overview.sources[n].held);
   const role = me?.role;
   return (
     <>
@@ -362,7 +408,7 @@ export default function TenantSources({ ws }) {
         <SourceCard key={n} name={n} onChanged={changed} report={overview.sources[n]} role={role} versions={versions[n] ?? []} ws={ws} />
       ))}
       {me && overview && canWrite(role) && (
-        <RunPanel blocked={blocked} jobId={jobId} onFinished={load} setJobId={setJobId} ws={ws} />
+        <RunPanel blocked={blocked} held={held} jobId={jobId} onFinished={load} setJobId={setJobId} ws={ws} />
       )}
       {me && overview && canAdmin(role) && <AddDataset onAdded={() => changed({})} ws={ws} />}
     </>

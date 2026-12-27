@@ -3,6 +3,7 @@ old operational databases, CSV drops and JSON event logs. Everything comes out
 as Arrow tables of strings plus a few typed columns, exactly as received."""
 from __future__ import annotations
 
+import codecs
 import csv
 import glob
 import io
@@ -221,6 +222,21 @@ def _read_upload_fixed_width(src: dict[str, Any], text: str) -> list[dict[str, A
 def _fixed_with_records(src: dict[str, Any], text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     body, report = fixed_body(src, text)
     return _fixed_rows(src, body), report
+
+
+def reading(src: dict[str, Any]) -> dict[str, Any]:
+    """What in a source's layout and columns decides which bytes land in which bronze column.
+    A model is approved for one reading: swap two fields and the same SQL reads something else."""
+    layout = src.get("layout") or {}
+    # Two spellings of one encoding read the same, and _upload_text drops a BOM for plain utf-8 too.
+    encoding = codecs.lookup(layout.get("encoding", "utf-8")).name.removesuffix("-sig")
+    out: dict[str, Any] = {"format": src["format"], "encoding": encoding}
+    if src["format"] == "fixed_width":
+        return {**out, "fields": sorted(({k: f[k] for k in ("name", "start", "width")} for f in layout["fields"]),
+                                        key=lambda f: f["start"])}
+    out |= {"delimiter": layout.get("delimiter", ","), "header": layout.get("header", True)}
+    # With a header the file names its own columns, and the declared ones only check them.
+    return out if out["header"] else {**out, "names": [c["name"] for c in src["columns"]]}
 
 
 def read_upload(src: dict[str, Any]) -> pa.Table:

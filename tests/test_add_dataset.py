@@ -67,7 +67,8 @@ def test_a_new_source_starts_at_version_one_and_the_old_one_stays_as_it_was(root
     _make()
     before = wt.source_versions(DEV_ORG_ID, SLUG, "orders")
     made = wt.add_sources(DEV_ORG_ID, SLUG, [_regions()], models=MODELS, created_by="user:a")
-    assert [(r["source"], r["version"]) for r in made] == [("regions", 1)]
+    assert [(r["source"], r["version"]) for r in made["sources"]] == [("regions", 1)]
+    assert made["gated"] is False and made["not_written"] == []
     assert wt.source_versions(DEV_ORG_ID, SLUG, "orders") == before
     assert [v["version"] for v in wt.source_versions(DEV_ORG_ID, SLUG, "regions")] == [1]
     assert [s["name"] for s in wt.load_workspace(DEV_ORG_ID, SLUG).spec["sources"]] == ["orders", "regions"]

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -289,8 +290,11 @@ def _expose(con: duckdb.DuckDBPyConnection, layer: str, name: str, data: pa.Tabl
     con.execute(f"create or replace view {layer}_{name} as select * from _{layer}_{name}")
 
 
-def migrate(pack: Pack, tracer: Tracer, run_id: str | None = None) -> dict[str, Any]:
-    """Legacy -> bronze -> silver -> gold, each table behind its own quality gate."""
+def migrate(pack: Pack, tracer: Tracer, run_id: str | None = None,
+            after_bronze: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+    """Legacy -> bronze -> silver -> gold, each table behind its own quality gate.
+
+    `after_bronze` gets the report so far. If it raises, no model runs."""
     run_id = run_id or time.strftime("%Y%m%d%H%M%S")
     lake = Lakehouse(pack)
     quality = pack.spec.get("quality", {})
@@ -314,6 +318,8 @@ def migrate(pack: Pack, tracer: Tracer, run_id: str | None = None) -> dict[str, 
                     res.checks += record_checks(res.table, records)
                 report["writes"].append({**res.to_dict(), **({"records": records} if records else {})})
 
+        if after_bronze is not None:
+            after_bronze(report)
         for layer in ("silver", "gold"):
             with tracer.span(f"transform.{layer}"):
                 con = lake.connect()
