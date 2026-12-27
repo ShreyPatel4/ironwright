@@ -15,6 +15,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from ironwright import workspaces_tenant as wt
+from ironwright.bridge import gate
 from ironwright.config import tenant_dir
 from ironwright.jobs.store import JobStore
 from ironwright.jobs.worker import Worker
@@ -947,3 +948,174 @@ def test_a_decision_is_not_recorded_when_nothing_could_resume_the_run(client):
     r = decide(client, admin, card)
     assert r.status_code == 422 and "silver draft" in r.json()["detail"]
     assert client.get(f"{base()}/cards/{out['card_id']}", headers=bearer(owner)).json()["decision"] is None
+
+
+# ---------------------------------------------------------------- "Add a source" is not a way around the card
+
+PEOPLE = b"person_id,holder_name\nH-1,Ana Reyes\nH-2,Bo Lind\nH-3,Cy Marsh\n"
+RAW_SILVER = {"silver": {"people.sql": "select person_id, holder_name from bronze_people"}}
+
+
+def _add_people(c, who, models=RAW_SILVER):
+    up = c.post("/uploads", headers=bearer(who), files=[("files", ("people.csv", PEOPLE, "text/csv"))]).json()
+    src = {"name": "people", "upload": f"{up['id']}/people.csv", "format": "csv",
+           "layout": {"delimiter": ",", "header": True, "encoding": "utf-8"},
+           "columns": [{"name": "person_id", "type": "string", "key": True}, {"name": "holder_name", "type": "string"}]}
+    return c.post(f"/workspaces/{SLUG}/sources", headers=bearer(who),
+                  json={"from_upload": up["id"], "sources": [src], "models": models})
+
+
+def _promote_once(c, owner, admin):
+    assert decide(c, admin, _card(c, owner, start_run(c, owner))).json()["run"]["state"] == "observed"
+
+
+def test_a_new_source_brings_no_silver_past_the_gate(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    _promote_once(client, owner, bo)
+    live = digest(d / "models")
+
+    r = _add_people(client, bo)
+    assert r.status_code == 201, r.text
+    assert digest(d / "models") == live
+    assert r.json()["gated"] is True and r.json()["not_written"] == ["silver.people"]
+    assert "people" in [s["name"] for s in yaml.safe_load((d / "workspace.yaml").read_text())["sources"]]
+
+    # The way in is the card: the route queued the draft, a run carries it, a second admin approves.
+    Worker(JobStore()).run_once(r.json()["draft_job"])
+    assert digest(d / "models") == live
+    card = _card(client, bo, start_run(client, bo))
+    assert "people" in card["tables"] and "Ana Reyes" not in str(card["samples"])
+    assert decide(client, bo, card).status_code == 422
+    assert digest(d / "models") == live
+    assert decide(client, owner, card).json()["run"]["state"] == "observed"
+    assert list((d / "models" / "silver").glob("*people.sql"))
+
+
+def _own_workspace(c, who, files):
+    """Files whose join column does not read like a key by its name."""
+    up = c.post("/uploads", headers=bearer(who), files=[("files", (n, b, "text/csv")) for n, b in files.items()]).json()
+    Worker(JobStore()).run_once(c.post(f"/uploads/{up['id']}/profile", headers=bearer(who)).json()["id"])
+    spec = c.get(f"/uploads/{up['id']}/proposal", headers=bearer(who)).json()["workspace"]
+    r = c.post("/workspaces", headers=bearer(who), json={"from_upload": up["id"], "slug": SLUG, "spec": spec,
+                                                       "silver": {"declined": [], "renames": {}}})
+    assert r.status_code == 201, r.text
+    d = wt._existing(who["org_id"], SLUG)
+    (d / "policies.yaml").write_text(yaml.safe_dump(PERMIT))
+    return d
+
+
+SITES = {"sites.csv": ("site,manager_code\n" + "".join(f"S{i:02d},M{i}\n" for i in range(20))).encode(),
+         "visits.csv": ("member_no,site,amt\n" + "".join(f"M-{i},S{i % 20:02d},{i}\n" for i in range(100))
+                        + "M-200,s01,5\nM-201,s02,6\n").encode()}
+
+
+@pytest.mark.parametrize("params", [None, {}])
+def test_a_new_source_changes_no_table_that_was_approved(client, params):
+    """The queued draft, and also a full redraft: `site` is a key only because two files share it."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = _own_workspace(client, owner, SITES)
+    _promote_once(client, owner, bo)
+    live = {p.name: p.read_text() for p in (d / "models" / "silver").glob("*.sql")}
+    assert all('upper(trim("site"))' in sql for sql in live.values())
+    job = _add_people(client, bo).json()["draft_job"]
+    Worker(JobStore()).run_once(job)
+    if params is not None:
+        job = client.post("/jobs", headers=bearer(bo), json={"workspace": SLUG, "kind": "silver_draft", "params": params})
+        Worker(JobStore()).run_once(job.json()["id"])
+    assert decide(client, owner, _card(client, bo, start_run(client, bo))).json()["run"]["state"] == "observed"
+    now = {p.name: p.read_text() for p in (d / "models" / "silver").glob("*.sql")}
+    assert {n: now[n] for n in live} == live and len(now) == len(live) + 1
+
+
+def test_a_new_source_that_joins_an_approved_table_still_meets_it(client):
+    """Alone, `site` in visits is no key. With sites it is one, so the card has to show both ends."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    codes = [f"s{i:02d}" for i in range(20)]
+    d = _own_workspace(client, owner, {"visits.csv": ("member_no,site,amt\n" + "".join(
+        f"M-{i},{codes[i % 20]},{i}\n" for i in range(100))).encode()})
+    _promote_once(client, owner, bo)
+    up = client.post("/uploads", headers=bearer(bo), files=[("files", (
+        "sites.csv", ("site,manager_code\n" + "".join(f"{c},M{i}\n" for i, c in enumerate(codes))).encode(), "text/csv"))]).json()
+    src = {"name": "sites", "upload": f"{up['id']}/sites.csv", "format": "csv",
+           "layout": {"delimiter": ",", "header": True, "encoding": "utf-8"},
+           "columns": [{"name": "site", "type": "string", "key": True}, {"name": "manager_code", "type": "string"}]}
+    r = client.post(f"/workspaces/{SLUG}/sources", headers=bearer(bo), json={"from_upload": up["id"], "sources": [src]})
+    Worker(JobStore()).run_once(r.json()["draft_job"])
+    card = _card(client, bo, start_run(client, bo))
+    assert set(card["tables"]) == {"sites", "visits"}
+    assert decide(client, owner, card).json()["run"]["state"] == "observed"
+    wt.run_workspace(owner["org_id"], SLUG)
+    from ironwright.lake import Lakehouse
+    con = Lakehouse(wt.load_workspace(owner["org_id"], SLUG)).connect()
+    assert con.execute("select count(*) from silver_visits join silver_sites using (site)").fetchone()[0] == 100
+    assert len(list((d / "models" / "silver").glob("*.sql"))) == 2
+
+
+def test_a_source_is_drafted_beside_another_upload_with_the_same_file_name(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    workspace(client, owner)
+    _promote_once(client, owner, bo)
+    up = client.post("/uploads", headers=bearer(bo), files=[("files", ("claims.csv", PEOPLE, "text/csv"))]).json()
+    src = {"name": "people", "upload": f"{up['id']}/claims.csv", "format": "csv",
+           "layout": {"delimiter": ",", "header": True, "encoding": "utf-8"},
+           "columns": [{"name": "person_id", "type": "string", "key": True}, {"name": "holder_name", "type": "string"}]}
+    r = client.post(f"/workspaces/{SLUG}/sources", headers=bearer(bo), json={"from_upload": up["id"], "sources": [src]})
+    Worker(JobStore()).run_once(r.json()["draft_job"])
+    got = JobStore().get(owner["org_id"], r.json()["draft_job"])["result"]
+    assert got["errors"] == [] and got["drafted"] == got["sources"]
+
+
+def test_a_draft_that_cannot_be_queued_still_says_the_source_is_there(client, monkeypatch):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    workspace(client, owner)
+    _promote_once(client, owner, bo)
+
+    def full(*_a, **_k):
+        raise OSError("disk full")
+    with monkeypatch.context() as m:
+        m.setattr(JobStore, "enqueue", full)
+        r = _add_people(client, bo)
+    assert r.status_code == 201 and r.json()["gated"] is True and r.json()["draft_job"] is None
+
+
+def test_adding_sql_waits_for_a_promotion_that_is_under_way(client):
+    import threading
+
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner)
+    start_run(client, owner)
+    out = []
+    add = threading.Thread(target=lambda: out.append(_add_people(client, owner)))
+    with gate.BridgeStore(d / "bridge").locked():
+        add.start()
+        add.join(1.5)
+        assert add.is_alive() and not (d / "models" / "silver" / "people.sql").exists()
+    add.join(60)
+    assert out[0].status_code == 201
+
+
+def test_new_gold_sql_cannot_read_raw_names_past_the_gate_either(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    bo = join_as(client, owner, "bo", "admin")
+    d = workspace(client, owner)
+    _promote_once(client, owner, bo)
+    live = digest(d / "models")
+    r = _add_people(client, bo, {"gold": {"names.sql": "select holder_name from bronze_people"}})
+    assert r.status_code == 201 and digest(d / "models") == live
+    assert r.json()["not_written"] == ["gold.names"]
+
+
+def test_before_any_approval_a_new_source_brings_its_silver(client):
+    """A run that only waits has promoted nothing, so the workspace works as it did."""
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner)
+    start_run(client, owner)
+    r = _add_people(client, owner)
+    assert r.status_code == 201 and r.json()["gated"] is False and "draft_job" not in r.json()
+    assert (d / "models" / "silver" / "people.sql").read_text() == RAW_SILVER["silver"]["people.sql"]

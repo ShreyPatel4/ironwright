@@ -48,6 +48,7 @@ from .profiler import (
     _DATE_FORMATS,
     _ORDER_PAIRS,
     _TIMESTAMP_FORMATS,
+    MAX_FILES,
     NULL_TOKENS,
     profile_files,
 )
@@ -614,22 +615,51 @@ def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str
     return {**save(org_id, slug, saved["draft"], declined, renames, by), "models": files, "gated": gated}
 
 
-def redraft(org_id: str, slug: str, log: Callable[[str], Any], by: str = "") -> dict[str, int]:
+def _profile_together(sources: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """(profile, the sources under the names it uses). A column can be a key only because it
+    joins another file, so files profiled one by one lose the rule that makes both ends meet.
+    Two uploads can hold the same file name, and then the source's own name stands in."""
+    given = [s["upload"].rsplit("/", 1)[-1] for s in sources]
+    named = [{**s, "upload": n if given.count(n) == 1 else f"{s['name']}__{n}"}
+             for s, n in zip(sources, given, strict=True)]
+    out: dict[str, Any] = {"files": [], "candidate_joins": []}
+    for at in range(0, len(named), MAX_FILES):  # past the profiler's cap, in groups
+        got = profile_files((s["upload"], Path(s["upload_path"]).read_bytes) for s in named[at:at + MAX_FILES])
+        out = {k: out[k] + got[k] for k in out}
+    return out, named
+
+
+def _with_joined(only: Iterable[str], profile: dict[str, Any], named: list[dict[str, Any]]) -> set[str]:
+    """These sources and every one they join, directly or through another. Both ends of a
+    join are cleaned by one rule, so a new end drafted alone could meet nothing."""
+    of = {s["upload"]: s["name"] for s in named}
+    pairs = [{of[j[side].rpartition(".")[0]] for side in ("left", "right")} for j in profile["candidate_joins"]]
+    out = set(only)
+    while more := {n for p in pairs if p & out for n in p} - out:
+        out |= more
+    return out
+
+
+def redraft(org_id: str, slug: str, log: Callable[[str], Any], by: str = "",
+            only: Iterable[str] | None = None) -> dict[str, Any]:
     """The job behind regenerate. It reads the latest upload of each source and keeps a new
     draft, with the human's earlier choices where they still mean something. It changes no
-    model, so starting it, which a member may do, changes nothing a run executes."""
+    model, so starting it, which a member may do, changes nothing a run executes.
+
+    `only` names the sources to draft, and what they join is drafted with them. The others keep
+    the draft they have, so a new source brings no changes to tables it has nothing to do with."""
     d = wt._existing(org_id, slug)
     spec = wt._normalize(org_id, wt._spec_of(d), wt._read_models(d))
-    sources = []
-    for i, src in enumerate(spec["sources"], 1):
-        name = src["upload"].rsplit("/", 1)[-1]
-        profile = profile_files([(name, Path(src["upload_path"]).read_bytes())])
-        sources += draft(profile, {"sources": [src]}, read_upload)["sources"]
-        if "file" in sources[-1]:
-            sources[-1]["file"] = f"{i:02d}_{src['name']}.sql"
-    made = {"sources": sources}
+    profile, named = _profile_together(spec["sources"])
+    made = draft(profile, {"sources": named}, read_upload)
     with _saving(org_id, slug):  # read here, or a choice made while this drafted would be lost
         saved = read_saved(org_id, slug) or {"declined": [], "renames": {}}
+        if only is not None:
+            fresh = _with_joined(only, profile, named)
+            kept = {s["name"]: s for s in saved.get("draft", {}).get("sources", []) if s["name"] not in fresh}
+            made = {"sources": [kept.get(s["name"], s) for s in made["sources"]]}
         _save(org_id, slug, made, set(saved["declined"]) & known_ids(made), saved["renames"], by)
+    sources = made["sources"]
     log(f"[{slug}] drafted silver for {len(_draftable(made))} of {len(sources)} sources")
-    return {"sources": len(sources), "drafted": len(_draftable(made))}
+    return {"sources": len(sources), "drafted": len(_draftable(made)),
+            "errors": [s["error"] for s in sources if "error" in s and (only is None or s["name"] in set(only))]}
