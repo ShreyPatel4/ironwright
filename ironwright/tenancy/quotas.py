@@ -26,6 +26,7 @@ from .models import DEV_ORG_ID
 
 log = logging.getLogger("ironwright.quotas")
 GIB = 1024 ** 3
+VISITOR_DOMAIN = "visitors.invalid"
 DEFAULT_PLAN = "free"
 PLANS: dict[str, dict[str, int]] = {
     "free": {"storage_bytes": GIB, "uploads": 20, "runs": 20, "ask": 100,
@@ -132,11 +133,13 @@ def refund_upload(org_id: str, now: float) -> None:
 
 
 def _seats(org_id: str, now: float) -> set[str]:
-    """Everyone with a seat: members, and whoever a live invite is holding one for."""
+    """Everyone with a seat: members, and whoever a live invite is holding one for. A demo
+    visitor is passing through and takes nobody's place."""
     with usage.engine().connect() as con:
         members = con.execute(sa.select(db.users.c.email)
                               .join(db.memberships, db.memberships.c.user_id == db.users.c.id)
-                              .where(db.memberships.c.org_id == org_id)).scalars().all()
+                              .where(db.memberships.c.org_id == org_id,
+                                     db.users.c.email.not_like(f"%@{VISITOR_DOMAIN}"))).scalars().all()
         invited = con.execute(sa.select(db.invites.c.email)
                               .where(db.invites.c.org_id == org_id, db.invites.c.expires_at > now)).scalars().all()
     return {*members, *invited}

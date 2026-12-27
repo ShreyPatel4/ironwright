@@ -75,6 +75,28 @@ def lake_location(pack: Pack) -> LakeLocation | None:
                         f"{uri}/tenants/{org}/workspaces/{pack.name}/lake")
 
 
+def clear_hosted_demo(pack: Pack) -> None:
+    """Start a demo pack's lake over, as generate does on a disk by removing its folder. A
+    hosted lake outlives the disk, and bronze only appends, so without this every restart
+    would add one more copy of the same rows. Never a tenant's: that lake is theirs."""
+    loc = lake_location(pack)
+    if loc is None or not loc.catalog.startswith("demo/"):
+        return
+    lake = Lakehouse(pack)
+    for ns in LAYERS:
+        for ident in lake.catalog.list_tables(ns):
+            lake.catalog.drop_table(ident)
+    if loc.warehouse.startswith("s3://"):
+        from . import hosted
+
+        try:
+            hosted.object_store().delete_dir(loc.warehouse.removeprefix("s3://"))
+        except FileNotFoundError:
+            pass
+        except OSError as e:  # the tables are gone from the catalog; what is left is only bytes
+            print(f"  could not clear old files of {loc.catalog}: {type(e).__name__}")
+
+
 @dataclass
 class WriteResult:
     table: str
