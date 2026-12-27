@@ -16,11 +16,17 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from ..config import setting
-from . import db, quotas, service
+from ..security import store as sec
+from . import db, quotas, service, usage
+from .models import principal_of
 
 DOMAIN = quotas.VISITOR_DOMAIN  # .invalid never resolves, and clean_email refuses it
 ORG_NAME = "Ironwright demo"
 _SLUG = re.compile(r"[a-z][a-z0-9-]{2,39}")
+
+
+class Closing(Exception):
+    """The demo org is being deleted, so nobody new comes in."""
 
 
 def demo_org() -> str | None:
@@ -38,6 +44,8 @@ def _sweep(con: Connection, now: float) -> None:
         db.users.c.email.like(f"%@{DOMAIN}"), db.users.c.id.not_in(live)))]
     if gone:
         con.execute(db.sessions.delete().where(db.sessions.c.user_id.in_(gone)))
+        for table in sec.USER_TABLES:
+            con.execute(table.delete().where(table.c.user_id.in_(gone)))
         con.execute(db.memberships.delete().where(db.memberships.c.user_id.in_(gone)))
         con.execute(db.users.delete().where(db.users.c.id.in_(gone)))
 
@@ -63,17 +71,20 @@ def reserve(slug: str, now: float) -> None:
             continue
 
 
-def visit(slug: str, now: float) -> dict[str, Any]:
+def visit(slug: str, now: float, seen: dict[str, str] | None = None) -> dict[str, Any]:
     for _ in range(3):  # two first visitors racing to make the org: the loser joins it
         try:
-            with db.engine().begin() as con:
+            with sec.engine().begin() as con:
                 _sweep(con, now)
                 org_id = _org_id(con, slug, now)
+                if service.is_deleting(con, org_id):
+                    raise Closing
                 user_id = service._id()
                 con.execute(db.users.insert().values(id=user_id, email=f"visitor-{user_id[:12]}@{DOMAIN}",
                                                      pw_hash=service._NOBODY, created_at=now))
                 con.execute(db.memberships.insert().values(org_id=org_id, user_id=user_id, role="viewer"))
-                token = service._open_session(con, user_id, org_id, now)
+                token = service._open_session(con, user_id, org_id, now, seen)
+                usage.audit(con, org_id, principal_of(user_id), "auth.demo", service._where(seen), now)
                 return {**service._session_answer(con, token, user_id, org_id), "demo": True}
         except IntegrityError:
             continue

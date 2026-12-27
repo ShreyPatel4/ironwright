@@ -60,3 +60,17 @@ def test_a_visitor_takes_the_demo_door_and_opens_a_pack(browser, invite_only):  
     expect(page.get_by_role("button", name="Pipeline")).to_be_visible()
     assert errors == []
     context.close()
+
+
+def test_a_font_host_that_never_answers_does_not_blank_the_console(browser, invite_only):  # noqa: F811
+    from playwright.sync_api import expect
+    context = browser.new_context()
+    page = context.new_page()
+    asked = []
+    context.route("https://fonts.googleapis.com/**", lambda route: asked.append(route))  # and no answer
+    page.goto(f"{invite_only}/console/", wait_until="commit")
+    expect(page.get_by_role("button", name="Enter the console")).to_be_visible(timeout=10_000)
+    assert asked, "the fonts are still asked for"
+    for route in asked:
+        route.abort()
+    context.close()

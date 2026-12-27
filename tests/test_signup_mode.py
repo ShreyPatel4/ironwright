@@ -151,6 +151,54 @@ def test_a_visitor_seat_cannot_be_signed_into_with_a_password(monkeypatch):
     assert c.post("/auth/login", json={"email": seat["email"], "password": PASSWORD}).status_code == 401
 
 
+def test_the_demo_door_sets_the_cookie_the_console_lives_on(monkeypatch):
+    """The console keeps no token, so a door that only answers one opens nothing in a browser."""
+    monkeypatch.setenv("IRONWRIGHT_DEMO_ORG", "ironwright-demo")
+    c = TestClient(create_platform_app(), base_url="https://testserver")
+    seat = c.post("/auth/demo").json()
+    assert c.cookies.get(auth.SESSION_COOKIE) == seat["token"]
+    assert c.get("/auth/status").json()["session"]["user_id"] == seat["user_id"]
+    assert c.post("/auth/logout", headers={"x-csrf-token": seat["csrf"]}).status_code == 200
+
+
+def test_a_visit_is_in_the_demo_org_s_audit_and_a_visitor_cannot_read_it(monkeypatch):
+    seeded = service.signup("demo-owner@example.com", PASSWORD, "Ironwright Demo", time.time())
+    monkeypatch.setenv("IRONWRIGHT_DEMO_ORG", seeded["org_slug"])
+    c = _client()
+    seat = c.post("/auth/demo").json()
+    path = f"/orgs/{seeded['org_slug']}/audit/chain?prefix=auth.demo"
+    assert c.get(path, headers={"authorization": f"Bearer {seat['token']}"}).status_code == 403
+    got = c.get(path, headers={"authorization": f"Bearer {seeded['token']}"})
+    assert got.status_code == 200 and seat["user_id"] in got.text
+
+
+def test_the_sweep_takes_everything_a_visitor_left(monkeypatch):
+    from ironwright.security import store
+
+    monkeypatch.setenv("IRONWRIGHT_DEMO_ORG", "ironwright-demo")
+    monkeypatch.setenv("IRONWRIGHT_SECRET_KEY", PROD["IRONWRIGHT_SECRET_KEY"])
+    c = _client()
+    seat = c.post("/auth/demo").json()
+    assert c.post("/auth/mfa/enrol", headers={"authorization": f"Bearer {seat['token']}"}).status_code == 200
+    start = auth._now()
+    monkeypatch.setattr(auth, "_now", lambda: start + 13 * 3600)
+    assert c.post("/auth/demo").status_code == 200
+    with store.engine().connect() as con:
+        for table in store.USER_TABLES:
+            left = con.execute(table.select().where(table.c.user_id == seat["user_id"])).all()
+            assert not left, table.name
+
+
+def test_no_mail_goes_to_a_visitor(monkeypatch):
+    from ironwright.security import outbox
+
+    monkeypatch.setenv("IRONWRIGHT_DEMO_ORG", "ironwright-demo")
+    c = _client()
+    seat = c.post("/auth/demo").json()
+    assert c.post("/auth/verify/resend", headers={"authorization": f"Bearer {seat['token']}"}).status_code == 200
+    assert not outbox.file_path().exists()
+
+
 def test_the_demo_door_is_rate_limited_like_the_other_doors():
     assert "/auth/demo" in DOORS and "/auth/demo" in auth.PUBLIC_ROUTES
 

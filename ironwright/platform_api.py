@@ -54,7 +54,9 @@ from .packs import list_packs, load_pack
 from .resolve import find as find_workspace
 from .resolve import is_tenant, workspace_pack
 from .scenario.spec import SpecError
-from .tenancy import DEV_ORG_ID, ROLES, Ctx, byokey, quotas, visitor
+from .security import tokens
+from .security.routes import router as auth_router
+from .tenancy import DEV_ORG_ID, Ctx, byokey, quotas, visitor
 from .tenancy import service as tenancy
 from .tenancy.models import at_least
 from .tenancy.routes_admin import router as admin_router
@@ -107,27 +109,6 @@ class BoardBody(BaseModel):
     tiles: list[dict[str, Any]]
 
 
-class LoginBody(BaseModel):
-    email: str
-    password: str
-
-
-class SignupBody(BaseModel):
-    email: str
-    password: str
-    org_name: str
-
-
-class InviteBody(BaseModel):
-    email: str
-    role: str = "member"
-
-
-class AcceptInviteBody(BaseModel):
-    token: str
-    password: str
-
-
 class CreateOrgBody(BaseModel):
     # A spec sent under the wrong keys must not come back as a 201 and a fake store chain.
     model_config = ConfigDict(extra="forbid")
@@ -148,7 +129,7 @@ _TENANT_PREFIX_LEN = 10
 _MAX_TENANT_WS_NAME = 40 - _TENANT_PREFIX_LEN
 # Folders under the data root that hold every tenant. Deleting a workspace removes
 # its folder, so no workspace may ever take one of these names.
-_TENANT_TREE = frozenset({"tenants", "demo"})
+_TENANT_TREE = frozenset({"tenants", "demo", "outbox"})
 
 # Writes in the sense of HTTP, reads in the sense of data. A viewer may run
 # them, and a tenant may run them on a demo pack.
@@ -195,9 +176,18 @@ WRITE_ROLES = {
     "/workspaces/{name}/bi": "admin",
     "/orgs/{slug}/invites": "admin",
     "/orgs/{slug}/llm-key": "admin",
+    "/orgs/{slug}/tokens": "admin",
+    "/orgs/{slug}/tokens/{token_id}": "admin",
     "/orgs/{slug}/members/{user_id}": "admin",  # the service keeps admins off owners
     "/orgs/{slug}/switch": "viewer",
     "/auth/logout": "viewer",
+    "/auth/sessions/{session_id}": "viewer",
+    "/auth/sessions/revoke-all": "viewer",
+    "/auth/verify/resend": "viewer",
+    "/auth/mfa/enrol": "viewer",
+    "/auth/mfa/confirm": "viewer",
+    "/auth/mfa/disable": "viewer",
+    "/auth/mfa/recovery-codes": "viewer",
 }
 
 
@@ -223,6 +213,10 @@ def _gate(request: Request) -> None:
         role = tenancy.role_in(c.user_id, request.path_params["slug"])
         if role is None:
             raise HTTPException(404, NOT_FOUND)
+        # ctx() asked about the session's org. This one may be another, with a stricter rule.
+        if template != "/orgs/{slug}/switch" and not auth_mod.dev_open() \
+                and tenancy.mfa_setup_required(c, request.path_params["slug"]):
+            raise HTTPException(403, auth_mod.MFA_FIRST)
     elif template.startswith("/workspaces/{name}"):
         name = request.path_params["name"]
         if not tenancy.can_see_workspace(c, name):
@@ -320,7 +314,11 @@ def _deciding(pack):
 
 
 def _requester_role(c: Ctx, actor: str) -> str | None:
-    """The role the requester holds now, in this org. Gone from the org means no role."""
+    """The role the requester holds now, in this org. Gone from the org means no role, and
+    so does a revoked token."""
+    if auth_mod.is_service(actor):
+        made = tokens.behind(c.org_id, actor)
+        return "member" if made and made[1] else None
     if not actor.startswith("user:"):
         return None
     return tenancy.role_in(actor.removeprefix("user:"), c.org_slug)
@@ -516,90 +514,6 @@ def create_platform_app() -> FastAPI:
         except FileNotFoundError:
             raise HTTPException(404, f"no board {slug}")
 
-    @app.get("/auth/status")
-    def auth_status() -> dict[str, Any]:
-        return {"seeded": auth_mod.seeded(), "dev_open": auth_mod.dev_open(),
-                "signup": auth_mod.signup_mode(), "demo": visitor.demo_org() is not None,
-                "note": "Every API route needs a session. Sign up to make an org, "
-                        "or accept an invite to join one."}
-
-    @app.post("/auth/demo")
-    def auth_demo() -> dict[str, Any]:
-        slug = visitor.demo_org()
-        if slug is None:
-            raise HTTPException(404, "this server has no demo org")
-        return visitor.visit(slug, auth_mod._now())
-
-    @app.post("/auth/signup", status_code=201)
-    def auth_signup(body: SignupBody) -> dict[str, Any]:
-        mode = auth_mod.signup_mode()
-        if mode == "invite":
-            raise HTTPException(403, "new orgs are by invite here. Ask an org owner for an invite, "
-                                     "or try the demo.")
-        if mode == "closed":
-            raise HTTPException(403, "signups are closed here")
-        try:
-            return tenancy.signup(body.email, body.password, body.org_name, auth_mod._now())
-        except tenancy.Invalid as e:
-            raise HTTPException(422, str(e)) from e
-        except tenancy.EmailTaken as e:
-            raise HTTPException(409, "that email already has an account; sign in instead") from e
-
-    @app.post("/auth/login")
-    def auth_login(body: LoginBody) -> dict[str, Any]:
-        try:
-            return tenancy.login(body.email, body.password, auth_mod._now())
-        except tenancy.BadCredentials as e:
-            raise HTTPException(401, "that email and password do not match") from e
-
-    @app.post("/auth/accept-invite")
-    def auth_accept_invite(body: AcceptInviteBody) -> dict[str, Any]:
-        if auth_mod.signup_mode() == "closed":
-            raise HTTPException(403, "signups are closed here, invites included")
-        try:
-            return tenancy.accept_invite(body.token, body.password, auth_mod._now())
-        except tenancy.NoSuchInvite as e:
-            raise HTTPException(404, "that invite is not valid") from e
-        except tenancy.BadCredentials as e:
-            raise HTTPException(401, "that email and password do not match") from e
-        except tenancy.Invalid as e:
-            raise HTTPException(422, str(e)) from e
-
-    @app.get("/auth/me")
-    def auth_me(request: Request, c: CtxDep) -> dict[str, Any]:
-        # A dev open server has no need of a token, but one it was handed still
-        # has to be alive, or a client would never learn it logged out.
-        token = auth_mod.bearer_token(request.headers)
-        if token:
-            c = auth_mod.session_ctx(token)
-            if c is None:
-                raise HTTPException(401, "no session", headers={"WWW-Authenticate": "Bearer"})
-        return auth_mod.describe(c)
-
-    @app.post("/auth/logout")
-    def auth_logout(request: Request) -> dict[str, Any]:
-        tenancy.revoke(auth_mod.bearer_token(request.headers))
-        return {"ok": True}
-
-    @app.post("/orgs/{slug}/switch")
-    def org_switch(slug: str, c: CtxDep) -> dict[str, Any]:
-        answer = tenancy.switch(c, slug, auth_mod._now())
-        if answer is None:
-            raise HTTPException(404, NOT_FOUND)
-        return answer
-
-    @app.post("/orgs/{slug}/invites", status_code=201)
-    def org_invite(slug: str, body: InviteBody, c: CtxDep) -> dict[str, Any]:
-        mine = tenancy.role_in(c.user_id, slug)
-        if body.role in ROLES and not at_least(mine, body.role):
-            raise HTTPException(403, "you cannot invite someone above your own role")
-        quotas.check_seat(slug, body.email, auth_mod._now())
-        try:
-            return {"token": tenancy.invite(slug, body.email, body.role, auth_mod._now(), c.principal),
-                    "email": body.email.strip().lower(), "role": body.role, "org_slug": slug}
-        except tenancy.Invalid as e:
-            raise HTTPException(422, str(e)) from e
-
     @app.get("/platform/map")
     def get_platform_map() -> dict[str, Any]:
         from .platform_map import platform_map
@@ -634,6 +548,10 @@ def create_platform_app() -> FastAPI:
                 raise HTTPException(404, f"no pending approval with seq {seq}")
             if row["actor"] == approver:
                 raise HTTPException(403, "you asked for this, so someone else decides it")
+            if auth_mod.is_service(row["actor"]):
+                made = tokens.behind(c.org_id, row["actor"])
+                if made and made[0] == approver:
+                    raise HTTPException(403, "your own API token asked for this, so someone else decides it")
             context = {"role": _requester_role(c, row["actor"])} if pack.is_tenant else None
             if body.decision == "deny":
                 ont.store.audit(actor=approver, on_behalf_of=row["actor"],
@@ -659,8 +577,19 @@ def create_platform_app() -> FastAPI:
             c: CtxDep) -> dict[str, Any]:
         actor = body.actor if auth_mod.dev_open() else c.principal
         pack = _serving_pack(name, c)
-        if pack.is_tenant and action not in (pack.ontology.get("actions") or {}):
-            raise HTTPException(404, f"no action named {action}; an owner or admin authors one first")
+        if action not in (pack.ontology.get("actions") or {}):
+            hint = "; an owner or admin authors one first" if pack.is_tenant else ""
+            raise HTTPException(404, f"no action named {action}{hint}")
+        if auth_mod.is_service(actor) and not pack.ontology["actions"][action].get("requires_approval"):
+            # The answer and the audit row have the shape of any other policy denial. Readers of
+            # the log expect it, and a 200 is what gets the row into the org's snapshot.
+            policy = {"allowed": False, "matched": [],
+                      "reason": "this action runs without an approval, so an API token cannot ask for it"}
+            with _ontology(pack) as ont:
+                ont.store.audit(actor=actor, on_behalf_of=None, action=action, status="denied", params=body.params,
+                                objects=[], before=None, after=None, evidence=[], policy=policy, approved_by=None,
+                                idempotency_key=None, action_run=None)
+            return {"status": "denied", "policy": policy}
         with _ontology(pack) as ont:
             return ont.act(action, body.params, actor=actor,
                            # On a tenant workspace only the session says who is asking.
@@ -859,7 +788,7 @@ def create_platform_app() -> FastAPI:
             # Generated policy files by bare name across every org, so it is never read here.
             return {"rules": orgpolicy_mod.tenant_rules(pack), "generated_rules": [], "actions": actions,
                     "note": "Default deny. These rules are the only ones that decide on this workspace, "
-                            "and the last one is the platform's: people can read. Your session sets "
+                            "and the last two are the platform's: people and API tokens can read. Your session sets "
                             "who you act as."}
         return {"rules": pack.policies.get("rules", []),
                 "generated_rules": orgpolicy_mod.active_rules(name),
@@ -966,6 +895,7 @@ def create_platform_app() -> FastAPI:
     app.include_router(settings_router)
     app.include_router(journey_routes.router)
     app.include_router(admin_router)
+    app.include_router(auth_router)
 
     # console/dist is built (make console) and gitignored, and the hosted image builds its
     # own. Absent, the API still serves, / says how to get it, and `ironwright platform`

@@ -104,6 +104,21 @@ A review of the merge found defects this walk does not look for: an approval tha
 
 **Verdict: still not ready.** The P0 is closed. Four P1s are left: QA-03 to QA-06.
 
+## Re-run, 24 December 2026
+
+I ran the walk on main plus #47, #48 and #59, none of them landed yet. Same setup: SQLite, local disk, headless Chromium, both widths, axe-core 4.10.2. The walk now signs in with the session cookie. The build was `75b1b02`; the commit after it adds this report and one password rule, which has its own test.
+
+| What | Result |
+|---|---|
+| The walk | 10 passed, in two parts because the first hit my time limit after four. No server error in the log. I did not keep its output |
+| QA-03 #53 | Fixed. 120 reads on each of two demo packs, 12 at a time: 240 answers of 200 |
+| QA-04 #54 | Fixed in the app and the Worker, with tests. **Open through coconutlabs.org:** there the Worker sees Vercel until the site sends a shared key. Nothing ran behind a real proxy |
+| QA-05 #55 | Fixed. 12 characters, not on the breached list, not one character repeated. The field says "at least 12 characters" |
+| QA-06 #56 | **Still open.** Back still leaves the console, and `#ask` still opens Workspaces |
+| QA-16 | **Still open.** The same critical axe findings, `select-name` first |
+
+**Verdict: still not ready.** QA-06 is left in the console, and the site's half of QA-04.
+
 ## Cross-ticket asks
 
 - G2 and G6 both need a rebase onto main, and whoever merges second must run `ruff check --select F821` and `tests/test_console_actions.py` on the result.

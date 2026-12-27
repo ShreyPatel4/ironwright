@@ -117,9 +117,15 @@ that is not in this table.
 | `IRONWRIGHT_DEV_OPEN` | off | `1` removes the login. Tests and demo-check only. Never on a reachable server. |
 | `IRONWRIGHT_KILL_SWITCH` | off | `1` turns off Ask and actions. Reads and health routes stay up. |
 | `IRONWRIGHT_CONSOLE_ORIGIN` | none | One origin allowed to call the API from a browser. Unset means same-origin only. |
-| `IRONWRIGHT_BASE_PATH` | none | A prefix the server also answers under, such as `/projects/ironwright/app` behind coconutlabs.org's rewrite. The root keeps working. See `deploy/cloudflare/README.md`. |
+| `IRONWRIGHT_BASE_PATH` | none | A prefix the server also answers under, such as `/projects/ironwright/app` behind coconutlabs.org's rewrite. The root keeps working. The session cookie's Path follows whichever one the sign in came through, and links in mail use the prefix. See `deploy/cloudflare/README.md`. |
 | `IRONWRIGHT_SIGNUP` | `open`, `invite` on `prod` | `open` lets anyone make an org, `invite` lets only the invited in, `closed` lets nobody new in. Signing in always works. |
 | `IRONWRIGHT_DEMO_ORG` | none | An org slug. Set, `POST /auth/demo` gives each visitor their own viewer seat in that org, with no password. The server makes the org at boot if it is missing, so no signup can take the slug. Naming an org that already exists opens it to every visitor as a viewer. |
+| `IRONWRIGHT_PUBLIC_URL` | `http://<host>:<port>` | The origin links in mail start with, like `https://coconutlabs.org`. Links never come from the request's Host header. |
+| `IRONWRIGHT_MAIL` | `file` | `file` writes mail to `<data>/outbox/mail.jsonl`, mode 0600, which is the local inbox. `resend` sends through Resend. |
+| `IRONWRIGHT_MAIL_KEY` | none | Secret. The Resend API key. |
+| `IRONWRIGHT_MAIL_FROM` | none | The From line, like `Ironwright <no-reply@coconutlabs.org>`. |
+| `IRONWRIGHT_CLIENT_IP_HEADER` | none | The header that holds the client's address, for a server behind a proxy, like `x-real-ip`. Name only a header the proxy always writes itself, over what the client sent. Unset, the sign-in limit counts by socket address. The Cloudflare Worker sets this. |
+| `IRONWRIGHT_COOKIE_SECURE` | `1` | `0` drops Secure from the session cookie, for plain http on a LAN name. Browsers keep Secure cookies on localhost without it. |
 | `IRONWRIGHT_METRICS_TOKEN` | none | Secret. The bearer token `GET /metrics` asks for. Unset means nobody can scrape. See `docs/operations.md`. |
 
 ### Storage
@@ -156,7 +162,7 @@ The warehouse layout on object storage is fixed by contract 2:
 | `IRONWRIGHT_LLM_MODEL` | per provider | Model name. |
 | `IRONWRIGHT_OLLAMA_URL` | `http://localhost:11434` | Ollama address. |
 | `IRONWRIGHT_PRINCIPAL` | `agent:mcp-client` | The identity the MCP server acts as. |
-| `IRONWRIGHT_SECRET_KEY` | none | Secret. The Fernet key that seals each org's own model key. Required on `staging` and `prod`. A malformed one stops the server anywhere. Make one with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Changing it makes stored keys unreadable, and those orgs get the template until an admin stores theirs again. |
+| `IRONWRIGHT_SECRET_KEY` | none | Secret. The Fernet key that seals each org's own model key and each person's two-step sign in secret. Required on `staging` and `prod`. A malformed one stops the server anywhere. Make one with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Changing it makes stored keys unreadable, and those orgs get the template until an admin stores theirs again. Two-step sign in secrets go unreadable too, so people sign in with a recovery code and set it up again. |
 | `ANTHROPIC_API_KEY` | none | Secret. Needed for `anthropic`. |
 | `OPENAI_API_KEY` | none | Secret. Needed for `openai`. |
 | `CF_ACCOUNT_ID` | none | Needed for `cloudflare`. |
@@ -333,9 +339,11 @@ Four things to know before you rely on it:
   disk. If either one dies, the service exits and Railway restarts both. No test has run that command.
 - **It runs as root.** Railway volumes need `RAILWAY_RUN_UID=0` for an image with a non-root user.
   Compose keeps the non-root user. Railway gives it up.
-- **The login limit sees one address.** S5 keys it on the socket and does not trust forwarded headers.
-  Behind Railway's proxy every client shares that address, so one person guessing passwords can lock
-  everyone out of login for the window. The fix needs a trusted proxy setting, which I have not added.
+- **The login limit needs `IRONWRIGHT_CLIENT_IP_HEADER`.** Without it every client behind Railway's proxy
+  shares one address, so one person guessing passwords can lock everyone out of login for the window.
+  Railway documents `x-real-ip`. Before relying on it, send a request with a made up `x-real-ip` and check in
+  Settings, Security that the session shows your own address. I have not run that. Another service in the
+  same Railway project can reach the app without the proxy and send any address it likes.
 - **R2 is untested.** CI proves the lake on the compose gateway. R2 speaks the same API, but no test has run on it.
 
 ## What CI proves

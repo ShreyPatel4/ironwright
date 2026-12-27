@@ -67,6 +67,7 @@ def test_the_vars_say_prod_under_the_prefix_and_hold_no_secret(wrangler):
     assert v["IRONWRIGHT_CONSOLE_ORIGIN"] == "https://coconutlabs.org"
     assert v["IRONWRIGHT_SIGNUP"] == "invite"
     assert v["IRONWRIGHT_DEMO_ORG"]
+    assert v["IRONWRIGHT_PUBLIC_URL"] == "https://coconutlabs.org", "links in mail start here"
     for key in v:
         assert not re.search(r"SECRET|PASSWORD|TOKEN|ACCESS_KEY|DB_URL", key), f"{key} belongs in wrangler secret put"
 
@@ -96,6 +97,21 @@ def test_every_secret_the_runbook_names_is_passed_to_the_container():
     assert {"IRONWRIGHT_SECRET_KEY", "IRONWRIGHT_DB_URL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} <= secrets
     for name in secrets:
         assert name in src, f"{name} is set on the Worker but never reaches the container"
+
+
+def test_the_app_trusts_the_header_the_worker_writes():
+    """Set in code beside the Worker that writes it, so no config can name another one."""
+    src = _index()
+    assert "IRONWRIGHT_CLIENT_IP_HEADER: CLIENT_IP_HEADER" in src
+    assert "headers.delete(CLIENT_IP_HEADER)" in src
+
+
+def test_every_mail_setting_reaches_the_container():
+    """Links in mail carry a sign in. A setting the Worker drops sends them to the wrong
+    place, or leaves them in a file on a disk that is gone after a sleep."""
+    src = _index()
+    for name in ("IRONWRIGHT_PUBLIC_URL", "IRONWRIGHT_MAIL", "IRONWRIGHT_MAIL_FROM", "IRONWRIGHT_MAIL_KEY"):
+        assert f'"{name}"' in src, name
 
 
 def test_the_runbook_has_the_checklist_in_order_and_a_diagram():

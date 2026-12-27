@@ -117,6 +117,21 @@ def test_a_wiped_disk_comes_back_on_the_first_request(hosted):
         assert r.json() == before
 
 
+def test_a_wiped_disk_comes_back_for_an_api_token_too(hosted):
+    """A token takes its own way through ctx(). A scheduled script may be the first caller
+    after a restart, and without this it would find an org with nothing in it."""
+    with client() as c:
+        ann = signup(c)
+        upload(c, ann)
+        made = c.post(f"/orgs/{ann['org_slug']}/tokens", headers=bearer(ann), json={"name": "ci", "scopes": ["read"]})
+        assert made.status_code == 201, made.text
+        before = c.get("/uploads", headers=bearer(made.json())).json()
+        assert before
+        restart(hosted)
+        after = c.get("/uploads", headers=bearer(made.json()))
+        assert after.status_code == 200 and after.json() == before
+
+
 def test_an_unreachable_store_is_a_503_and_never_an_empty_org(hosted, monkeypatch):
     with client() as c:
         who = signup(c)
@@ -134,6 +149,24 @@ def test_an_unreachable_store_is_a_503_and_never_an_empty_org(hosted, monkeypatc
     monkeypatch.undo()
     monkeypatch.setenv("IRONWRIGHT_STATE_URI", f"file://{hosted.remote}")
     assert len(manifest(hosted, who["org_id"])["files"]) > 0
+
+
+def test_a_store_that_cannot_be_read_still_lets_people_sign_out(hosted, monkeypatch):
+    with client() as c:
+        ann = signup(c)
+        upload(c, ann)
+        restart(hosted)
+        monkeypatch.setattr(durable, "ensure_hydrated", _cannot)
+        assert c.get("/uploads", headers=bearer(ann)).status_code == 503
+        assert c.get("/auth/me", headers=bearer(ann)).status_code == 200
+        assert c.post(f"/orgs/{ann['org_slug']}/switch", headers=bearer(ann)).status_code == 200
+        ann = c.post("/auth/login", json={"email": "ann@example.com", "password": PASSWORD}).json()
+        gone = c.post(f"/orgs/{ann['org_slug']}/delete", headers=bearer(ann), json={"confirm": ann["org_slug"]})
+        assert gone.status_code in (200, 202), gone.text
+
+
+def _cannot(org_id: str) -> None:
+    raise durable.DurableError("broken")
 
 
 def test_a_failed_persist_is_logged_and_the_request_still_answers(hosted, monkeypatch, caplog):

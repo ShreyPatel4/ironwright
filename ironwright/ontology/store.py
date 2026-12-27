@@ -19,6 +19,8 @@ import duckdb
 # Guards the audit append's read-seq-then-insert across threads; module level
 # because separate requests open separate store instances over the same file.
 _AUDIT_LOCK = threading.Lock()
+# Guards making the tables and macros of a store nobody has opened yet.
+_SCHEMA_LOCK = threading.Lock()
 
 SCHEMA = """
 create table if not exists objects (type varchar, id varchar, title varchar, props json, version integer,
@@ -52,11 +54,20 @@ class OntologyStore:
         self.path = path
         self.con = duckdb.connect(str(path), read_only=read_only)
         if not read_only:
-            self.con.execute(SCHEMA)
-            self.con.execute("create or replace macro src_key(t, i, s) as "
-                             "(select source_key from crosswalk where type = t and id = i and system = s limit 1)")
-            self.con.execute("create or replace macro ont_id(t, s, k) as "
-                             "(select id from crosswalk where type = t and system = s and source_key = k limit 1)")
+            # Every read of a workspace opens a store, so opening one that exists must write
+            # nothing: two "create or replace" at once conflict, and one read answered 500.
+            # Two first opens would still race, hence the lock. DuckDB's file lock keeps other
+            # processes out. "if not exists" keeps an old body, so a macro that changes needs
+            # a new name.
+            with _SCHEMA_LOCK:
+                self._create()
+
+    def _create(self) -> None:
+        self.con.execute(SCHEMA)
+        self.con.execute("create macro if not exists src_key(t, i, s) as "
+                         "(select source_key from crosswalk where type = t and id = i and system = s limit 1)")
+        self.con.execute("create macro if not exists ont_id(t, s, k) as "
+                         "(select id from crosswalk where type = t and system = s and source_key = k limit 1)")
 
     def reset(self) -> None:
         for t in ("objects", "object_history", "crosswalk", "merge_log", "review_queue", "links", "built_keys"):

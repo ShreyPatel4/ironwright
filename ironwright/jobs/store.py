@@ -210,15 +210,16 @@ class JobStore:
         return True
 
     def cancel(self, org_id: str, job_id: str) -> str | None:
-        """Queued jobs cancel now. Running ones get the flag their handler polls."""
+        """Queued jobs cancel now. Running ones get the flag their handler polls. An org's
+        deletion is not anyone's to cancel: its people are gone already."""
         scoped = (jobs.c.id == job_id, jobs.c.org_id == org_id)
         with self.engine.begin() as c:
-            hit = c.execute(jobs.update().where(*scoped, jobs.c.state == "queued")
+            hit = c.execute(jobs.update().where(*scoped, jobs.c.state == "queued", jobs.c.kind != "org_delete")
                             .values(state="cancelled", finished_at=_now()))
             if hit.rowcount == 1:
                 return "cancelled"
-            state = c.execute(sa.select(jobs.c.state).where(*scoped)).scalar_one_or_none()
-            if state == "running":
+            state, kind = c.execute(sa.select(jobs.c.state, jobs.c.kind).where(*scoped)).first() or (None, None)
+            if state == "running" and kind != "org_delete":
                 c.execute(job_runtime.update().where(job_runtime.c.job_id == job_id)
                           .values(cancel_requested=True))
             return state

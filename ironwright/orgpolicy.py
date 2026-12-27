@@ -53,8 +53,10 @@ ESCALATION_PREFIX = "esc-"
 DESTRUCTIVE_VERBS = ("close", "delete", "delist", "purge", "terminate")
 
 # The org-level default for a tenant workspace. A tenant's functions are only ever the
-# generated reads, and agents and actions never match it.
+# generated reads, and agents and actions never match it. An API token needs the ask scope
+# before it gets this far.
 _MEMBERS_READ = {"id": "org-default-members-read", "effect": "permit", "principal": "user:*", "action": "function:*"}
+_TOKENS_READ = {"id": "org-default-tokens-read", "effect": "permit", "principal": "service:*", "action": "function:*"}
 
 _HEADER = ("# Generated from org.json by ironwright.orgpolicy. Do not hand-edit.\n"
            "# Changes go through the preview and apply flow; the log sits beside this file.\n")
@@ -241,7 +243,7 @@ def combined(name: str, now: str | None = None) -> tuple[list[dict[str, Any]], l
 
 def tenant_rules(pack: Any) -> list[dict[str, Any]]:
     """Every rule that decides on a tenant workspace, in evaluation order."""
-    return [*pack.policies.get("rules", []), _MEMBERS_READ]
+    return [*pack.policies.get("rules", []), _MEMBERS_READ, _TOKENS_READ]
 
 
 def live_engine(name: str, now: str | None = None, pack: Any = None):

@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import auth, config
+from . import auth, clientip, config
 from .cli import _is_loopback
 
 log = logging.getLogger("ironwright.hosted")
@@ -45,6 +45,7 @@ def check_posture() -> None:
         raise SystemExit(f"refusing to start: IRONWRIGHT_DEV_OPEN=1 with IRONWRIGHT_ENV={env}")
     try:
         auth.signup_mode()
+        clientip.header()
     except ValueError as e:
         raise SystemExit(f"refusing to start: {e}") from None
     if env != "prod":

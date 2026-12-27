@@ -29,6 +29,8 @@
     "IRONWRIGHT_BASE_PATH": "/projects/ironwright/app",
     // The browser's origin behind the rewrite. At the root of workers.dev the request is same origin.
     "IRONWRIGHT_CONSOLE_ORIGIN": "https://coconutlabs.org",
+    // Links in mail start here, then the prefix. Without it they would name the container.
+    "IRONWRIGHT_PUBLIC_URL": "https://coconutlabs.org",
     "IRONWRIGHT_SIGNUP": "invite",
     "IRONWRIGHT_DEMO_ORG": "ironwright-demo",
     "IRONWRIGHT_STATE_URI": "s3://ironwright-state/prod/state",

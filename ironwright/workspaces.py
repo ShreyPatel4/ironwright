@@ -36,7 +36,7 @@ _NAME = re.compile(r"[a-z][a-z0-9_-]{1,39}")
 _MARKER = ".ironwright-workspace"
 # Folders the platform keeps directly under the data root. An organization
 # with one of these names would own them, and deleting it would delete them.
-_RESERVED = {"auth"}
+_RESERVED = {"auth", "outbox"}
 
 
 def _dir(name: str) -> Path:
