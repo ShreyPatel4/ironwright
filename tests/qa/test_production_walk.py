@@ -306,7 +306,7 @@ def open_workspace(tab: Tab, name: str) -> None:
     page = tab.page
     page.goto(f"{BASE}/console/")
     page.evaluate("n => localStorage.setItem('iw.last', JSON.stringify({ws: n, view: null}))", name)
-    page.reload()
+    page.goto(f"{BASE}/console/")  # not a reload: the address names a view now, and it would win
     tab.quiet()
 
 
@@ -435,18 +435,21 @@ def test_back_forward_reload_and_deep_links(browser, tenant):
     note("nav", "url after switching views", ask=at_ask, audit=page.url, changed=at_ask != page.url)
     page.go_back()
     tab.quiet()
+    assert page.locator("main h2").first.inner_text() == "Ask"
     note("nav", "back from Audit", url=page.url, heading=page.locator("h2").first.inner_text()
          if page.locator("h2").count() else None, shot=tab.shot("n-back-from-audit"))
     page.go_forward()
     tab.quiet()
     page.reload()
     tab.quiet()
+    assert page.url.endswith("/audit") and page.locator("main h2").first.inner_text() == "Audit"
     note("nav", "reload", url=page.url, heading=page.locator("h2").first.inner_text()
          if page.locator("h2").count() else None)
     tab.close()
     fresh = Tab(browser, session=tenant["session"])
     fresh.page.goto(f"{BASE}/console/#ask")
     fresh.quiet()
+    assert fresh.page.locator("main h2").first.inner_text() == "Ask"  # this org has one workspace
     note("nav", "deep link /console/#ask in a new tab", heading=fresh.page.locator("h2").first.inner_text()
          if fresh.page.locator("h2").count() else None, shot=fresh.shot("n-deep-link"))
     fresh.close()
@@ -633,12 +636,17 @@ def test_isolation_by_url_in_the_browser(browser, tenant):
     tab.quiet()
     leaked = page.locator("button.card", has_text=tenant["ws"]).count()
     page.evaluate(f"localStorage.setItem('iw.last', JSON.stringify({{ws: '{tenant['ws']}', view: 'explorer'}}))")
-    page.reload()
+    page.goto(f"{BASE}/console/")
     tab.quiet()
     body = page.inner_text("body")
     note("isolation", "B with A's workspace in iw.last", card=leaked, shows_name=tenant["ws"] in body,
          shot=tab.shot("i-b-with-a-last"))
     assert leaked == 0
+    page.goto(f"{BASE}/console/#w/{tenant['ws']}/explorer")
+    tab.quiet()
+    seen = page.inner_text("main")
+    note("isolation", "B opens a link to A's workspace", says=seen[:200], shot=tab.shot("i-b-link-to-a"))
+    assert "No workspace here" in seen, seen
     for path in (f"/workspaces/{tenant['ws']}/objects/Customer", f"/workspaces/{tenant['ws']}/ontology",
                  f"/workspaces/{tenant['ws']}/ask/log"):
         assert call("GET", path, token=b["token"])[0] == 404

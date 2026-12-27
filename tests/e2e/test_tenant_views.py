@@ -12,6 +12,7 @@ CI runs this in the demo job, where a skip fails the job.
 """
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -264,8 +265,9 @@ def test_a_stored_view_that_cannot_apply_shows_the_reason(browser, live, built):
     console = Console(browser, live, built)
     console.page.evaluate(
         "ws => localStorage.setItem('iw.last', JSON.stringify({ ws, view: 'training' }))", built.workspace)
-    console.page.reload()
+    console.page.goto(f"{live}/console/")  # no view in the address, so the stored one opens
     console.settle()
+    expect(console.page).to_have_url(re.compile("/training$"))
     expect(console.page.locator("main")).to_contain_text("hidden")
     console.assert_no_error_state("stored training view")
     console.context.close()

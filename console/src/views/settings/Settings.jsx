@@ -20,9 +20,8 @@ const TABS = [
 ];
 const RANK = ["viewer", "member", "admin", "owner"];
 
-export default function Settings({ onGone, onRotated, onSignedOut }) {
+export default function Settings({ onGone, onRotated, onSignedOut, setTab, tab }) {
   const [me, setMe] = useState(null);
-  const [active, setActive] = useState(null);
   const [gone, setGone] = useState(false);
   const [err, setErr] = useState(null);
 
@@ -43,7 +42,8 @@ export default function Settings({ onGone, onRotated, onSignedOut }) {
   if (!me) return <><h2>Settings</h2><Err e={err} /></>;
 
   const tabs = TABS.filter(([, , needed]) => RANK.indexOf(me.role) >= RANK.indexOf(needed));
-  const key = active ?? tabs[0][0];
+  const key = tabs.find(([k]) => k === tab)?.[0] ?? tabs[0][0];
+  const refused = TABS.find(([k]) => k === tab && k !== key);  // a link to a tab above your role
   const Active = tabs.find(([k]) => k === key)[3];
   return (
     <>
@@ -52,9 +52,10 @@ export default function Settings({ onGone, onRotated, onSignedOut }) {
       <div className="row" role="tablist">
         {tabs.map(([k, label]) => (
           <button aria-selected={k === key} className={k === key ? "btn" : "btn ghost"} key={k}
-                  onClick={() => setActive(k)} role="tab">{label}</button>
+                  onClick={() => setTab(k)} role="tab">{label}</button>
         ))}
       </div>
+      {refused && <p className="note">That link opens {refused[1]}, which needs the {refused[2]} role.</p>}
       <Active me={me} onDeleted={() => setGone(true)} onRotated={onRotated} onSignedOut={onSignedOut}
               slug={me.org_slug} />
     </>

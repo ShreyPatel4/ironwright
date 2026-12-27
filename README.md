@@ -17,7 +17,7 @@ its own ontology and its own agent:
 
 Everything runs on a laptop for $0. No Docker, no API keys, no cloud account.
 
-It is also a hosted product now. A team signs up, uploads exports from their old systems, and gets
+There is also a team version, not deployed anywhere yet. You can run it yourself. A team signs up, uploads exports from their old systems, and gets
 the same gated pipeline over their own files. A second org on the same server gets a 404 on all of it.
 
 ## Quickstart: your own files, from a fresh clone

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Err } from "./components.jsx";
 import { api } from "./api.js";
+import { parse, useRoute } from "./route.js";
 import Pipeline from "./views/Pipeline.jsx";
 import Explorer from "./views/Explorer.jsx";
 import Ontology from "./views/Ontology.jsx";
@@ -47,6 +48,11 @@ const VIEWS = [
   ["orgpolicy", "Governance", OrgPolicy],
   ["platform", "Platform", Platform],
 ];
+const VIEW_KEYS = VIEWS.map(([k]) => k);
+const labelOf = (view) => VIEWS.find(([k]) => k === view)?.[1];
+// The address this moment. Work that ends late asks this, because its own render is old by then.
+const whereNow = () => parse(location.hash, VIEW_KEYS);
+const firstView = (w) => (w.kind === "organization" ? "organization" : "pipeline");
 const PACK_GROUPS = [
   ["MAP", ["platform"]],
   ["DATA", ["data", "pipeline", "loads", "explorer"]],
@@ -78,8 +84,8 @@ function NewOrganization({ onCreated, startOpen = false }) {
   async function create() {
     setBusy(true); setErr(null);
     try {
-      await api.createWorkspace({ name, archetype, size: Number(size), seed: Number(seed) });
-      const made = name;
+      // The server may give it another name, with your org in front.
+      const { name: made } = await api.createWorkspace({ name, archetype, size: Number(size), seed: Number(seed) });
       setOpen(false); setName("");
       onCreated(made);
     } catch (e) { setErr(e); }
@@ -135,31 +141,23 @@ function NewOrganization({ onCreated, startOpen = false }) {
 
 const KIND_LABEL = { pack: "demo company", organization: "your organization", workspace: "your workspace" };
 
-// An invite link is /console/#invite=<token>, and reset and verify links work the same
-// way. A fragment never reaches a server log.
-function linkToken(kind) {
-  const m = new RegExp(`^#${kind}=(.+)$`).exec(location.hash);
-  return m ? decodeURIComponent(m[1]) : null;
-}
-const inviteToken = () => linkToken("invite");
-
 function onboarded() {
   try { return localStorage.getItem("iw.onboarded") === "1"; } catch { return true; }
 }
 function setOnboarded() {
   try { localStorage.setItem("iw.onboarded", "1"); } catch { /* fine */ }
 }
+function lastPlace() {
+  try { return JSON.parse(localStorage.getItem("iw.last") ?? "null"); } catch { return null; }
+}
 
 export default function App() {
   const [workspaces, setWorkspaces] = useState(null);
-  const [wsName, setWsName] = useState(null);
-  const [view, setView] = useState(null);
+  const [route, go] = useRoute(VIEW_KEYS);
   const [err, setErr] = useState(null);
-  const [welcome, setWelcome] = useState(() => !onboarded());
-  const [invite, setInvite] = useState(inviteToken);
   const [orgFormOpen, setOrgFormOpen] = useState(false);
-  const [reset, setReset] = useState(() => linkToken("reset"));
-  const [verify, setVerify] = useState(() => linkToken("verify"));
+  const wsName = route.at === "ws" ? route.ws : null;
+  const view = route.at === "ws" ? route.view : null;
   // The session is an httpOnly cookie. Nothing about it is kept in the page or in
   // storage: on load the server says who this is, or nobody.
   const [session, setSession] = useState(null);
@@ -173,7 +171,15 @@ export default function App() {
     setPrincipal(s.principal);
     // A demo visitor is a viewer who cannot upload or make anything, so the setup tour has
     // nothing to offer them. Invited viewers still get it.
-    if (s.demo) { setOnboarded(); setWelcome(false); }
+    if (s.demo) {
+      setOnboarded();
+      if (route.at === "setup") go({ at: null }, { replace: true });
+    }
+    // An invite can move an open console to another org. The old org's list goes at once.
+    if (session && (session.org_id !== s.org_id || session.user_id !== s.user_id)) {
+      asking.current += 1;
+      setWorkspaces(null);
+    }
     setSession(kept);
   }
   function forget() {
@@ -183,7 +189,9 @@ export default function App() {
       localStorage.removeItem("iw.onboarded");
     } catch { /* fine */ }
     setCsrf(null);
-    setSession(null); setWsName(null); setView(null); setWelcome(true);
+    asking.current += 1;
+    setSession(null); setWorkspaces(null);
+    go({ at: null }, { replace: true });
   }
   // The door shows once the answer has cleared the cookie. Before that a reload would still
   // be signed in. A server that says nothing gets five seconds.
@@ -199,95 +207,128 @@ export default function App() {
     endSession();
   }
 
-  // A mailed link opened in a tab that already shows the console changes only the hash.
-  useEffect(() => {
-    const read = () => { setReset(linkToken("reset")); setVerify(linkToken("verify")); setInvite(inviteToken()); };
-    window.addEventListener("hashchange", read);
-    return () => window.removeEventListener("hashchange", read);
-  }, []);
-
   useEffect(() => {
     try { localStorage.removeItem("iw.session"); } catch { /* fine */ }
     api.authStatus().then((s) => { if (s.session) signIn(s.session); }, () => {}).finally(() => setBooted(true));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Only the newest answer counts. One that a sign out overtook would show the next person
+  // this org's list.
+  const asking = useRef(0);
   const refresh = useCallback(async () => {
+    const mine = ++asking.current;
     try {
       const w = await api.workspaces();
+      if (mine !== asking.current) return w;
       setWorkspaces(w);
       setErr(null);
       return w;
-    } catch (e) { setErr(e); return []; }
+    } catch (e) { if (mine === asking.current) setErr(e); return []; }
   }, []);
   // Workspaces need a session, so the first load waits for one.
   const setupFirst = !!session?.mfa_setup_required;
   useEffect(() => { if (session && !setupFirst) refresh(); }, [refresh, session?.org_id, session?.user_id, setupFirst]);
+  // The list is read again each time it comes on screen, by a click or by Back.
+  const listing = route.at === "workspaces" || route.at === "short";
+  useEffect(() => { if (listing && session && !setupFirst) refresh(); }, [listing]);
   const [devOpen, setDevOpen] = useState(false);
   useEffect(() => { api.authStatus().then((s) => setDevOpen(!!s.dev_open)).catch(() => {}); }, []);
   const devBadge = devOpen && (
     <span className="badge bad" style={{ position: "fixed", right: 12, top: 10, zIndex: 10 }}>dev open</span>
   );
 
+  // An address that names no screen, or only half of one, gets the rest here. It replaces
+  // the entry, so Back never lands on the half address.
   useEffect(() => {
-    if (!wsName) return;
-    try { localStorage.setItem("iw.last", JSON.stringify({ ws: wsName, view })); } catch { /* fine */ }
-  }, [wsName, view]);
-  useEffect(() => {
-    if (!workspaces || wsName || welcome || !session) return;
-    try {
-      const last = JSON.parse(localStorage.getItem("iw.last") ?? "null");
-      const w = last && workspaces.find((x) => x.name === last.ws);
-      if (w) { setWsName(w.name); setView(last.view ?? (w.kind === "organization" ? "organization" : "pipeline")); }
-    } catch { /* fine */ }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaces, session, welcome]);
+    if (!session || setupFirst) return;
+    const settle = (to) => go(to, { replace: true });
+    if (!route.at && !onboarded()) { settle({ at: "setup" }); return; }
+    if (!workspaces) return;
+    const named = (name) => workspaces.find((w) => w.name === name);
+    if (route.at === "ws" && !route.view) {
+      const w = named(route.ws);
+      if (w) settle({ at: "ws", ws: w.name, view: firstView(w) });
+      return;
+    }
+    if (route.at && route.at !== "short") return;
+    const last = lastPlace();
+    let w = last && named(last.ws);
+    if (route.at === "short") {
+      const own = workspaces.filter((x) => x.kind === "workspace");
+      w = w || (own.length === 1 ? own[0] : null);
+      if (w) settle({ at: "ws", ws: w.name, view: route.view });
+      return;  // with no workspace to pick, the list asks which one
+    }
+    settle(w ? { at: "ws", ws: w.name, view: VIEW_KEYS.includes(last.view) ? last.view : firstView(w) }
+      : { at: "workspaces" });
+  }, [go, route, session, setupFirst, workspaces]);
 
   const ws = workspaces?.find((w) => w.name === wsName) ?? null;
+  // Only a place that exists is worth remembering. A dead link does not replace it.
+  const place = ws && view ? JSON.stringify({ ws: ws.name, view }) : null;
+  useEffect(() => {
+    if (!place) return;
+    try { localStorage.setItem("iw.last", place); } catch { /* fine */ }
+  }, [place]);
   const groups = groupsFor(ws?.kind);
   // A stored view, or a link on the platform map, can name a view this workspace hides.
   const hiddenHere = ws?.kind === "workspace" && TENANT_HIDDEN.has(view);
   const Active = hiddenHere ? null : VIEWS.find(([k]) => k === view)?.[2];
 
-  function openWorkspace(w) {
-    setWsName(w.name);
-    setView(w.kind === "organization" ? "organization" : "pipeline");
+  // The list on this page can be older than the address. I look once more before I say
+  // that a workspace is not there.
+  const unknown = session && !setupFirst && workspaces && wsName && !ws ? wsName : null;
+  const [lookedFor, setLookedFor] = useState(null);
+  useEffect(() => {
+    setLookedFor(null);
+    if (!unknown) return undefined;
+    let current = true;
+    refresh().then(() => { if (current) setLookedFor(unknown); });
+    return () => { current = false; };
+  }, [refresh, unknown]);
+
+  const openView = useCallback((v) => go({ at: "ws", ws: wsName, view: v }), [go, wsName]);
+  function openWorkspace(w, v = null) {
+    // A short link is half an address. The answer replaces it, or Back would ask again.
+    go({ at: "ws", ws: w.name, view: v ?? firstView(w) }, { replace: whereNow().at === "short" });
   }
+  const setStep = useCallback((tab, how) => go({ at: "setup", tab }, how), [go]);
 
   function chooseStart(id) {
-    setOnboarded(); setWelcome(false);
+    setOnboarded();
     const retail = workspaces?.find((w) => w.name === "retail") ?? workspaces?.[0];
     if (id === "demo" && retail) { openWorkspace(retail); return; }
-    if (id === "org") { setOrgFormOpen(true); return; }
-    if ((id === "byod" || id === "map") && retail) { setWsName(retail.name); setView("platform"); }
+    if ((id === "byod" || id === "map") && retail) { openWorkspace(retail, "platform"); return; }
+    if (id === "org") setOrgFormOpen(true);
+    go({ at: "workspaces" });
   }
 
-  if (reset) {
+  // A used link leaves no entry behind, so its token is not in the history.
+  const linkDone = () => go({ at: null }, { replace: true });
+  if (route.at === "reset") {
     return (
       <main style={{ margin: "0 auto" }}>
         {devBadge}
-        <ResetPassword token={reset} onDone={() => { history.replaceState(null, "", location.pathname); setReset(null); }} />
+        <ResetPassword token={route.token} onDone={linkDone} />
       </main>
     );
   }
 
-  if (verify) {
+  if (route.at === "verify") {
     return (
       <main style={{ margin: "0 auto" }}>
         {devBadge}
-        <VerifyEmail token={verify} onDone={() => { history.replaceState(null, "", location.pathname); setVerify(null); }} />
+        <VerifyEmail token={route.token} onDone={linkDone} />
       </main>
     );
   }
 
-  if (invite) {
+  if (route.at === "invite") {
     return (
       <main style={{ margin: "0 auto" }}>
         {devBadge}
-        <Join onEnter={(s) => {
-          history.replaceState(null, "", location.pathname);
-          setInvite(null); setWelcome(true); signIn(s);
-        }} token={invite} />
+        <Join onEnter={(s) => { go({ at: "setup" }, { replace: true }); signIn(s); }} token={route.token} />
       </main>
     );
   }
@@ -313,11 +354,11 @@ export default function App() {
     );
   }
 
-  if (welcome && workspaces) {
+  if (route.at === "setup" && workspaces) {
     return (
       <main style={{ margin: "0 auto" }}>
-        <Onboarding onChoose={chooseStart} onSignOut={signOut}
-                    onSkip={() => { setOnboarded(); setWelcome(false); refresh(); }} />
+        <Onboarding onChoose={chooseStart} onSignOut={signOut} setStep={setStep} step={route.tab}
+                    onSkip={() => { setOnboarded(); go({ at: "workspaces" }); }} />
       </main>
     );
   }
@@ -327,12 +368,11 @@ export default function App() {
       {devBadge}
       <nav className="rail">
         <div className="mark"><b>Ironwright</b>legacy systems to governed agents</div>
-        <button aria-current={view === null}
-                onClick={() => { setView(null); setWsName(null); refresh(); }}>
+        <button aria-current={route.at === "workspaces" || route.at === "short"}
+                onClick={() => { go({ at: "workspaces" }); if (listing) refresh(); }}>
           Workspaces
         </button>
-        <button aria-current={view === "settings"}
-                onClick={() => { setWsName(null); setView("settings"); }}>
+        <button aria-current={route.at === "settings"} onClick={() => go({ at: "settings" })}>
           Settings
         </button>
         {ws && groups.map(([g, keys]) => (
@@ -340,7 +380,7 @@ export default function App() {
             <div className="railgroup">{g}</div>
             {keys.map((k) => {
               const [, label] = VIEWS.find(([vk]) => vk === k);
-              return <button aria-current={view === k} key={k} onClick={() => setView(k)}>{label}</button>;
+              return <button aria-current={view === k} key={k} onClick={() => openView(k)}>{label}</button>;
             })}
           </div>
         ))}
@@ -372,17 +412,29 @@ export default function App() {
       </nav>
       <main>
         <Err e={err} />
-        {view === "settings" && <Settings onGone={orgGone} onRotated={signIn} onSignedOut={forget} />}
-        {!ws && view !== "settings" && workspaces && (
+        {route.at === "settings" && (
+          <Settings onGone={orgGone} onRotated={signIn} onSignedOut={forget} setTab={(tab) => go({ at: "settings", tab })}
+                    tab={route.tab} />
+        )}
+        {unknown && lookedFor === unknown && !err && (
+          <div data-testid="no-such-workspace">
+            <h2>No workspace here</h2>
+            <p className="sub">This link opens a workspace called <span className="mono">{unknown}</span>. Your
+              org has none by that name. It may be gone, or it may belong to another org.</p>
+            <button className="btn" onClick={() => go({ at: "workspaces" })}>See your workspaces</button>
+          </div>
+        )}
+        {(route.at === "workspaces" || route.at === "short") && workspaces && (
           <>
             <h2>Workspaces</h2>
+            {route.at === "short" && <p>Pick a workspace to open {labelOf(route.view)}.</p>}
             <p className="sub">Each workspace is one company's whole migration: its legacy systems,
               lakehouse, ontology, agents and audit trail. The demo companies are provable
               end to end; the organizations are ones you created. The level beside each is
               derived from artifacts on this machine, never declared.</p>
             <div className="cards" style={{ marginBottom: 18 }}>
               {workspaces.map((w) => (
-                <button className="card" key={w.name} onClick={() => openWorkspace(w)}>
+                <button className="card" key={w.name} onClick={() => openWorkspace(w, route.view)}>
                   <span>
                     <span className="kind">{KIND_LABEL[w.kind] ?? w.kind}</span><br />
                     <b>{w.title}</b>
@@ -396,10 +448,11 @@ export default function App() {
               setOrgFormOpen(false);
               const w = await refresh();
               const created = w.find((x) => x.name === name);
-              if (created) openWorkspace(created);
+              // It can take a while. If you moved on, you stay where you are.
+              if (created && ["workspaces", "short"].includes(whereNow().at)) openWorkspace(created);
             }} startOpen={orgFormOpen} />
             <p className="note" style={{ marginTop: 16 }}>
-              Want your own data in here? <a href="#welcome" onClick={(e) => { e.preventDefault(); setWelcome(true); }}>
+              Want your own data in here? <a href="#setup" onClick={(e) => { e.preventDefault(); go({ at: "setup" }); }}>
               Open the setup wizard</a>.
             </p>
           </>
@@ -407,8 +460,12 @@ export default function App() {
         {hiddenHere && <p className="note">{TENANT_HIDDEN_REASON}</p>}
         {ws && Active && (
           <Active key={ws.name}
-                  onDeleted={async () => { setWsName(null); setView(null); await refresh(); }}
-                  refresh={refresh} setView={setView} ws={ws} />
+                  onDeleted={async () => {
+                    // The delete can end after you moved on, and then you stay where you are.
+                    if (whereNow().ws === ws.name) go({ at: "workspaces" }, { replace: true });
+                    await refresh();
+                  }}
+                  refresh={refresh} setView={openView} ws={ws} />
         )}
       </main>
     </>
