@@ -1021,11 +1021,16 @@ def _gate_drift(org_id: str, d: Path, pack: Pack) -> None:
 
 def _next_run_id(d: Path, pack: Pack) -> str:
     """Later than any run before it, as text, because bronze_x picks max(_run_id).
-    Two runs in one second would otherwise share an id and read as one."""
+    Two runs in one second would otherwise share an id and read as one. The lake is asked too:
+    a run that died before its record was written leaves rows whose id is only there."""
+    from .lake import Lakehouse
     stamp = time.strftime("%Y%m%d%H%M%S")
+    lake = Lakehouse(pack)
     seen = [_report(pack, "migrate").get("run_id", "")]
     for src in pack.spec["sources"]:
         seen += [run["run_id"] for r in _read_versions(d, src["name"]) for run in r["runs"]]
+        with contextlib.suppress(NoSuchTableError):
+            seen += [h["run_id"] or "" for h in lake.history(f"bronze.{src['name']}")]
     last = max(seen)
     return stamp if stamp > last else f"{last}a"
 

@@ -8,6 +8,7 @@ approved its model.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -456,8 +457,13 @@ def test_two_admins_are_not_stuck_when_no_reading_is_on_record(client):  # noqa:
     assert decide(client, bo, card).json()["run"]["state"] == "observed"
 
 
-def test_rows_no_record_names_do_not_count_as_approved(client, monkeypatch):  # noqa: F811
-    """A run that died after bronze. Then the old reading is approved again, and a check stops the next file."""
+@pytest.mark.parametrize("one_second", [False, True])
+def test_rows_no_record_names_do_not_count_as_approved(client, monkeypatch, one_second):  # noqa: F811
+    """A run that died after bronze. Then the old reading is approved again, and a check stops the next file.
+    On a fast machine all of it fits in one second, and the dead run's id must not be used again."""
+    if one_second:
+        real = time.strftime
+        monkeypatch.setattr(time, "strftime", lambda f, *a: "20261227104315" if f == "%Y%m%d%H%M%S" else real(f, *a))
     owner, bo, _ = mail_approved(client)
     assert decide(client, owner, moved_card(client, bo)).json()["run"]["state"] == "observed"
     with monkeypatch.context() as m:
