@@ -218,8 +218,13 @@ def _gold(page, _state) -> None:
     expect(page.get_by_text("nothing saved yet")).to_be_visible()
 
 
+def _run_board(page, _state) -> None:
+    expect(page.get_by_text("No runs yet.")).to_be_visible()
+    expect(page.get_by_text("Nothing is waiting.")).to_be_visible()
+
+
 CONTENT: dict[str, Callable] = {
-    "Gold": _gold,
+    "Gold": _gold, "Run board": _run_board,
     "Platform": _platform, "Sources": _sources, "Pipeline": _pipeline, "Loads": _loads,
     "Data explorer": _explorer, "Ontology": _ontology, "Discovery": _discovery, "Ask": _ask, "Boards": _boards,
     "BI embed": _bi, "Approvals": _approvals, "Audit": _audit, "Governance": _governance, "Principals": _principals,

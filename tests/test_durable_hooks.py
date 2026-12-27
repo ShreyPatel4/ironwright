@@ -448,3 +448,42 @@ def test_the_gold_contract_survives_a_wiped_disk(hosted, tmp_path):
     restart(hosted)
     with client() as c:
         assert [c.get(f"/workspaces/{SLUG}/{p}", headers=bearer(who)).json() for p in ("gold", "bridge/plan")] == before
+
+
+def test_a_change_waiting_at_the_gate_survives_a_wiped_disk(hosted):
+    """The run, its card, the audit chain and the graph's checkpoint are four files. A second
+    admin decides after the restart, and the change goes live from there."""
+    import yaml
+    from test_silver_journey import created, join_as, profiled
+
+    from ironwright import workspaces_tenant as wt
+
+    base = f"/workspaces/{SLUG}/bridge"
+    with client() as c:
+        who = signup(c)
+        created(c, who, *profiled(c, who))
+        admin = join_as(c, who, "bo", "admin")
+        (wt._existing(who["org_id"], SLUG) / "policies.yaml").write_text(yaml.safe_dump({"default": "deny", "rules": [
+            {"id": "promotes", "effect": "permit", "principal": "agent:silver-builder",
+             "action": "action:bridge.promote.silver"}]}))
+        run = c.post(f"{base}/runs", headers=bearer(who), json={})
+        assert run.status_code == 201 and run.json()["state"] == "escalated", run.text
+        card = c.get(f"{base}/cards/{run.json()['card_id']}", headers=bearer(who)).json()
+    restart(hosted)
+    with client() as c:
+        assert c.get(f"{base}/cards/{card['card_id']}", headers=bearer(admin)).json() == card
+        r = c.post(f"{base}/cards/{card['card_id']}/decide", headers=bearer(admin),
+                   json={"decision": "approve", "content_hash": card["content_hash"]})
+        assert r.status_code == 200 and r.json()["run"]["state"] == "observed", r.text
+        promoted = {f: s for f, s in _silver(who).items() if "sha256" in s}
+        assert promoted
+    restart(hosted)
+    with client() as c:
+        assert c.get(f"{base}/board", headers=bearer(who)).json()["runs"][0]["state"] == "observed"
+        assert {f: s for f, s in _silver(who).items() if "sha256" in s} == promoted
+
+
+def _silver(who: dict) -> dict[str, str]:
+    from ironwright import workspaces_tenant as wt
+
+    return {p.name: p.read_text() for p in (wt._existing(who["org_id"], SLUG) / "models" / "silver").glob("*.sql")}

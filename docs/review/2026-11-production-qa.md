@@ -119,6 +119,23 @@ I ran the walk on main plus #47, #48 and #59, none of them landed yet. Same setu
 
 **Verdict: still not ready.** QA-06 is left in the console, and the site's half of QA-04.
 
+## Re-run, 25 December 2026
+
+I ran the walk on main plus #47, #48, #59, the fix for #56, #49 and #50, none of them landed yet. Same setup: SQLite, local disk, headless Chromium, both widths. The build was `1b3f8d6`. The commits after it change the promotion gate, two late moves in the console and tests, and the full suite ran on them.
+
+| What | Result |
+|---|---|
+| The walk | 10 passed in 10 minutes. No server error in the log. I did not run axe this time |
+| QA-06 #56 | Fixed. Back goes from Audit to Ask, Forward and reload go to Audit, and `/console/#ask` opens Ask. The walk now fails if any of these breaks. Every view, settings tab and wizard step has an address |
+| Isolation | New check: org B opens a link to org A's workspace. It reads the same as a link to a workspace that never existed |
+| QA-04 #54 | **Still open through coconutlabs.org.** Needs the site's half |
+| QA-16 | **Still open.** Not touched |
+| #22, #26 | Re-tested on main `648c5f5`: the real wizard in a browser goes from sign up to a cited answer, on clean files and on files with duplicate rows. 9 passed. Both can be closed |
+
+New on this build: the Gold screen and the Run board. A review of the two found approved changes that could never ship and shipped changes that did not stay. They are fixed with tests, and the build log has the story. Open on the Run board: no screen writes the permit a promotion needs, so a customer must add it to `policies.yaml`, and until then an approval is refused with that reason. (Closed the same day, after this walk: an admin gives it on the board. See the build log.)
+
+**Verdict: every P0 and P1 of this report is closed in the code except the site's half of QA-04. Still not ready to launch until that is done and these series are on main with CI green.**
+
 ## Cross-ticket asks
 
 - G2 and G6 both need a rebase onto main, and whoever merges second must run `ruff check --select F821` and `tests/test_console_actions.py` on the result.

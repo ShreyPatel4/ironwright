@@ -105,6 +105,7 @@ stateDiagram-v2
   Escalated --> Approved: human approves in the inbox
   Escalated --> Drafted: human rejects with a reason
   Approved --> Promoted: supervisor watches the deploy
+  Approved --> Drafted: it never went live, and a human takes the approval back
   Promoted --> Observed: drift, DQ and freshness monitors on
   Observed --> Drafted: drift or a broken contract reopens it
   Promoted --> [*]
@@ -120,10 +121,14 @@ stateDiagram-v2
   card: the diff, before and after samples, scores, lineage and the compliance result, all cited by
   evidence id. It goes to the human inbox (the approvals we ship today, extended to pipeline changes).
 - **Approved.** A human with the right role approves. Never the requester, never an agent
-  (segregation of duties, already enforced by G6).
+  (segregation of duties, already enforced by G6). Someone who changed the choices or the
+  sources behind a draft after it was asked for cannot approve it either. If the record does not say
+  who did, nobody can, and a new run starts clean.
 - **Promoted.** The agent applies the change with the supervisor watching that exact action, using the
   same `act()` order we use today: idempotency, policy, params, preconditions, approval, edits, outbox,
-  audit. Nothing irreversible happens before `interrupt()`.
+  audit. Nothing irreversible happens before `interrupt()`. The policy starts at deny. An admin gives
+  the agent its permit for a layer on the Run board, or takes it back, and both land in the bridge's
+  audit chain. The permit approves nothing by itself.
 - **Observed.** Monitors watch freshness, drift and DQ. A breach reopens the item and escalates. It does
   not quietly patch production.
 

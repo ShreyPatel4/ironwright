@@ -6,6 +6,7 @@ import Pipeline from "./views/Pipeline.jsx";
 import Explorer from "./views/Explorer.jsx";
 import Ontology from "./views/Ontology.jsx";
 import Approvals from "./views/Approvals.jsx";
+import RunBoard from "./views/RunBoard.jsx";
 import Audit from "./views/Audit.jsx";
 import Ask from "./views/Ask.jsx";
 import Sources from "./views/Sources.jsx";
@@ -43,6 +44,7 @@ const VIEWS = [
   ["agents", "Agents", Agents],
   ["training", "Training", Training],
   ["approvals", "Approvals", Approvals],
+  ["bridge", "Run board", RunBoard],
   ["audit", "Audit", Audit],
   ["governance", "Governance", Governance],
   ["principals", "Principals", Principals],
@@ -59,11 +61,12 @@ const PACK_GROUPS = [
   ["MAP", ["platform"]],
   ["DATA", ["data", "pipeline", "loads", "gold", "explorer"]],
   ["SEMANTIC", ["discovery", "semantic", "ask"]],
-  ["OPERATE", ["boards", "bi", "agents", "training", "approvals", "audit"]],
+  ["OPERATE", ["boards", "bi", "agents", "training", "approvals", "bridge", "audit"]],
   ["GOVERN", ["governance", "principals"]],
 ];
-// A demo pack has no gold contract of its own, so the step shows on a tenant workspace only.
-const WORKSPACE_ONLY = new Set(["gold"]);
+// The bridge works on your own uploads. A demo pack has no gold contract and no runs, so
+// these two show on a tenant workspace only.
+const WORKSPACE_ONLY = new Set(["gold", "bridge"]);
 const WORKSPACE_ONLY_REASON = "This view is for a workspace made from your own files. This company has none of it.";
 const ORG_GROUPS = [["MAP", ["platform"]], ["ORGANIZATION", ["organization", "orgpolicy"]]];
 // A workspace from your own files has no agents yet (contract 3), so these two views have

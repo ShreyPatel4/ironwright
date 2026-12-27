@@ -25,9 +25,11 @@ becomes a literal. A draft holds no cell value either: reasons carry counts and 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -490,10 +492,83 @@ def _saved_path(org_id: str, slug: str) -> Path:
     return wt._existing(org_id, slug) / DRAFT_FILE
 
 
-def save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str], renames: dict[str, dict[str, str]]) -> dict[str, Any]:
+def save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str], renames: dict[str, dict[str, str]],
+         by: str = "") -> dict[str, Any]:
+    with _saving(org_id, slug):
+        return _save(org_id, slug, made, declined, renames, by)
+
+
+def _saving(org_id: str, slug: str):
+    return wt._flock(_saved_path(org_id, slug).parent / ".silver_draft.lock")
+
+
+def _save(org_id: str, slug: str, made: dict[str, Any], declined: Iterable[str],
+          renames: dict[str, dict[str, str]], by: str) -> dict[str, Any]:
     record = {"draft": made, "declined": sorted(set(declined)), "renames": renames}
+    was = read_saved(org_id, slug)
+    return _record(org_id, slug, record, was, sources_of(org_id, slug), by)
+
+
+def _record(org_id: str, slug: str, record: dict[str, Any], was: dict[str, Any] | None, sources_before: Any,
+            by: str) -> dict[str, Any]:
+    """Keep the draft with who shaped it. `rev` counts changes to anything a draft is made from,
+    `chose` has each person's last one, and `inputs` is the state those names account for. If
+    the state before this change is not the one last kept, somebody changed it unseen."""
+    from ..bridge.gate import UNKNOWN
+    rev, chose = (was or {}).get("rev", 0), dict((was or {}).get("chose") or {})
+
+    def add(who: str) -> None:
+        nonlocal rev
+        rev += 1
+        chose[who] = rev
+    now = fingerprint(sources_of(org_id, slug), record)
+    if was:
+        before = fingerprint(sources_before, was)
+        if was.get("inputs") not in (None, before):
+            add(UNKNOWN)
+        if now != before:
+            add(_person(org_id, by) or UNKNOWN)
+    record = {**record, "rev": rev, "chose": chose, "inputs": now}
     wt._replace(_saved_path(org_id, slug), json.dumps(record, indent=1, sort_keys=True))
     return record
+
+
+def _person(org_id: str, by: str) -> str | None:
+    """A token acts for whoever made it, and that person may not approve their own work."""
+    from ..security import tokens
+    if not by.startswith(tokens.SERVICE):
+        return by
+    made = tokens.behind(org_id, by)
+    return made[0] if made else None
+
+
+def sources_of(org_id: str, slug: str) -> Any:
+    return wt._spec_of(wt._existing(org_id, slug)).get("sources")
+
+
+@contextmanager
+def changing_sources(org_id: str, slug: str, by: str) -> Iterator[None]:
+    """Hold this around a change to a source, which a silver draft is also made from. Nobody
+    reads the new source without the name on it, and a refused change names nobody."""
+    if read_saved(org_id, slug) is None:
+        yield
+        return
+    with _saving(org_id, slug):
+        was, before = read_saved(org_id, slug), sources_of(org_id, slug)
+        yield
+        _record(org_id, slug, {k: was[k] for k in ("draft", "declined", "renames")}, was, before, by)
+
+
+def drafted_from(org_id: str, slug: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The spec and the kept draft as they stood at one moment."""
+    with _saving(org_id, slug):
+        return wt._spec_of(wt._existing(org_id, slug)), read_saved(org_id, slug)
+
+
+def fingerprint(sources: Any, saved: dict[str, Any]) -> str:
+    """Everything a silver model is made from: the sources, the kept draft and the choices."""
+    body = [sources, saved["draft"], saved["declined"], saved["renames"]]
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def read_saved(org_id: str, slug: str) -> dict[str, Any] | None:
@@ -503,6 +578,8 @@ def read_saved(org_id: str, slug: str) -> dict[str, Any] | None:
         return json.loads(wt._read_small(path, DRAFT_FILE))
     except FileNotFoundError:
         return None
+    except json.JSONDecodeError as e:
+        raise wt.WorkspaceError(f"{DRAFT_FILE}: not valid json") from e
 
 
 def _write_models(d: Path, files: dict[str, str]) -> None:
@@ -517,25 +594,32 @@ def _write_models(d: Path, files: dict[str, str]) -> None:
         wt._replace(folder / name, sql)
 
 
-def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str, dict[str, str]]) -> dict[str, Any]:
-    """Regenerate: the kept draft with these choices becomes models/silver. Reads no rows."""
+def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str, dict[str, str]],
+                  by: str = "") -> dict[str, Any]:
+    """Regenerate: the kept draft with these choices becomes models/silver. Reads no rows.
+
+    Once a person approved the live silver models at the gate, this keeps the choices and
+    writes no model. The next bridge run drafts from them, and a person approves that."""
+    from ..bridge.gate_routes import has_promoted, layer_lock
     saved = read_saved(org_id, slug)
     if saved is None:
         raise DraftError("this workspace has no silver draft yet: queue a silver_draft job first")
     d = wt._existing(org_id, slug)
     spec = wt._normalize(org_id, wt._spec_of(d), wt._read_models(d))
     files = models(saved["draft"], spec, declined, renames)
-    _write_models(d, files)
-    return {**save(org_id, slug, saved["draft"], declined, renames), "models": files}
+    with layer_lock(d):  # a promotion between the question and the write would be undone
+        gated = has_promoted(d, "silver")
+        if not gated:
+            _write_models(d, files)
+    return {**save(org_id, slug, saved["draft"], declined, renames, by), "models": files, "gated": gated}
 
 
-def redraft(org_id: str, slug: str, log: Callable[[str], Any]) -> dict[str, int]:
+def redraft(org_id: str, slug: str, log: Callable[[str], Any], by: str = "") -> dict[str, int]:
     """The job behind regenerate. It reads the latest upload of each source and keeps a new
     draft, with the human's earlier choices where they still mean something. It changes no
     model, so starting it, which a member may do, changes nothing a run executes."""
     d = wt._existing(org_id, slug)
     spec = wt._normalize(org_id, wt._spec_of(d), wt._read_models(d))
-    saved = read_saved(org_id, slug) or {"declined": [], "renames": {}}
     sources = []
     for i, src in enumerate(spec["sources"], 1):
         name = src["upload"].rsplit("/", 1)[-1]
@@ -544,7 +628,8 @@ def redraft(org_id: str, slug: str, log: Callable[[str], Any]) -> dict[str, int]
         if "file" in sources[-1]:
             sources[-1]["file"] = f"{i:02d}_{src['name']}.sql"
     made = {"sources": sources}
-    keep = set(saved["declined"]) & known_ids(made)
-    save(org_id, slug, made, keep, saved["renames"])
+    with _saving(org_id, slug):  # read here, or a choice made while this drafted would be lost
+        saved = read_saved(org_id, slug) or {"declined": [], "renames": {}}
+        _save(org_id, slug, made, set(saved["declined"]) & known_ids(made), saved["renames"], by)
     log(f"[{slug}] drafted silver for {len(_draftable(made))} of {len(sources)} sources")
     return {"sources": len(sources), "drafted": len(_draftable(made))}

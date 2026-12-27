@@ -4,13 +4,15 @@ import { Err } from "../components.jsx";
 
 export default function Audit({ ws }) {
   const [rows, setRows] = useState([]);
+  const [gate, setGate] = useState(null);
   const [verify, setVerify] = useState(null);
   const [err, setErr] = useState(null);
 
   const load = useCallback(() => {
     api.audit(ws.name).then(setRows).catch(setErr);
+    api.bridgeAudit(ws.name).then(setGate).catch(setErr);
   }, [ws.name]);
-  useEffect(() => { setVerify(null); setErr(null); load(); }, [load]);
+  useEffect(() => { setGate(null); setVerify(null); setErr(null); load(); }, [load]);
 
   async function check() {
     setErr(null);
@@ -47,6 +49,34 @@ export default function Audit({ ws }) {
           ))}
         </tbody>
       </table></div>
+
+      {gate && (gate.total > 0 || !gate.intact) && (
+        <>
+          <h3>Pipeline changes</h3>
+          <div className="row">
+            <span className={`badge ${gate.intact ? "ok" : "bad"}`}>{gate.intact ? `intact · ${gate.total} rows` : "CHAIN BROKEN"}</span>
+            <span className="note">The Run board keeps its own chain: every permit, decision and promotion. The newest
+              are here. The steps the supervisor ran are counted and not listed.</span>
+          </div>
+          <div className="scroll"><table aria-label="pipeline changes">
+            <thead><tr><th>seq</th><th>actor</th><th>what</th><th>status</th><th>run</th><th>approved by</th><th>reason</th><th>hash</th></tr></thead>
+            <tbody>
+              {gate.rows.map((r) => (
+                <tr key={r.seq}>
+                  <td className="mono">{r.seq}</td>
+                  <td className="mono">{r.actor}</td>
+                  <td className="mono">{r.kind}</td>
+                  <td>{r.status}</td>
+                  <td className="mono">{r.run_id ?? r.layer ?? ""}</td>
+                  <td className="mono">{r.approved_by ?? ""}</td>
+                  <td>{r.reason ?? ""}</td>
+                  <td className="mono">{String(r.hash).slice(0, 10)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table></div>
+        </>
+      )}
     </>
   );
 }
