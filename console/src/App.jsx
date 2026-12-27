@@ -21,6 +21,7 @@ import OrgPolicy from "./views/OrgPolicy.jsx";
 import Training from "./views/Training.jsx";
 import BIEmbed from "./views/BIEmbed.jsx";
 import Onboarding from "./views/Onboarding.jsx";
+import Gold from "./views/Gold.jsx";
 import Login from "./views/Login.jsx";
 import Join from "./views/onboarding/Join.jsx";
 import Settings from "./views/settings/Settings.jsx";
@@ -32,6 +33,7 @@ const VIEWS = [
   ["data", "Sources", Sources],
   ["pipeline", "Pipeline", Pipeline],
   ["loads", "Loads", Loads],
+  ["gold", "Gold", Gold],
   ["explorer", "Data explorer", Explorer],
   ["semantic", "Ontology", Ontology],
   ["discovery", "Discovery", Discovery],
@@ -55,11 +57,14 @@ const whereNow = () => parse(location.hash, VIEW_KEYS);
 const firstView = (w) => (w.kind === "organization" ? "organization" : "pipeline");
 const PACK_GROUPS = [
   ["MAP", ["platform"]],
-  ["DATA", ["data", "pipeline", "loads", "explorer"]],
+  ["DATA", ["data", "pipeline", "loads", "gold", "explorer"]],
   ["SEMANTIC", ["discovery", "semantic", "ask"]],
   ["OPERATE", ["boards", "bi", "agents", "training", "approvals", "audit"]],
   ["GOVERN", ["governance", "principals"]],
 ];
+// A demo pack has no gold contract of its own, so the step shows on a tenant workspace only.
+const WORKSPACE_ONLY = new Set(["gold"]);
+const WORKSPACE_ONLY_REASON = "This view is for a workspace made from your own files. This company has none of it.";
 const ORG_GROUPS = [["MAP", ["platform"]], ["ORGANIZATION", ["organization", "orgpolicy"]]];
 // A workspace from your own files has no agents yet (contract 3), so these two views have
 // nothing to show. The rail says that instead of opening them to an error. Approvals stays:
@@ -274,7 +279,8 @@ export default function App() {
   const groups = groupsFor(ws?.kind);
   // A stored view, or a link on the platform map, can name a view this workspace hides.
   const hiddenHere = ws?.kind === "workspace" && TENANT_HIDDEN.has(view);
-  const Active = hiddenHere ? null : VIEWS.find(([k]) => k === view)?.[2];
+  const notHere = !!ws && ws.kind !== "workspace" && WORKSPACE_ONLY.has(view);
+  const Active = hiddenHere || notHere ? null : VIEWS.find(([k]) => k === view)?.[2];
 
   // The list on this page can be older than the address. I look once more before I say
   // that a workspace is not there.
@@ -378,7 +384,7 @@ export default function App() {
         {ws && groups.map(([g, keys]) => (
           <div key={g}>
             <div className="railgroup">{g}</div>
-            {keys.map((k) => {
+            {keys.filter((k) => !WORKSPACE_ONLY.has(k) || ws.kind === "workspace").map((k) => {
               const [, label] = VIEWS.find(([vk]) => vk === k);
               return <button aria-current={view === k} key={k} onClick={() => openView(k)}>{label}</button>;
             })}
@@ -458,6 +464,7 @@ export default function App() {
           </>
         )}
         {hiddenHere && <p className="note">{TENANT_HIDDEN_REASON}</p>}
+        {notHere && <p className="note">{WORKSPACE_ONLY_REASON}</p>}
         {ws && Active && (
           <Active key={ws.name}
                   onDeleted={async () => {

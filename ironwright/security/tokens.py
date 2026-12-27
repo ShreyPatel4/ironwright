@@ -30,6 +30,7 @@ from ..tenancy.models import Ctx
 from . import store
 
 PREFIX = "iwt_"
+SERVICE = "service:"  # how every token's principal starts
 TOUCH_SECONDS = 60
 SCOPES: dict[str, frozenset[tuple[str, str]]] = {
     "read": frozenset({("POST", "/workspaces/{name}/lake/query"),
@@ -56,7 +57,7 @@ def _hash(raw: str) -> str:
 
 
 def principal_of(token_id: str) -> str:
-    return f"service:{token_id}"
+    return f"{SERVICE}{token_id}"
 
 
 def allows(scopes: frozenset[str], method: str, template: str | None) -> bool:

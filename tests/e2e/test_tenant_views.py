@@ -214,7 +214,12 @@ def _platform(page, _state) -> None:
 
 
 # Every view holds real content, or a green walk would prove only that nothing threw.
+def _gold(page, _state) -> None:
+    expect(page.get_by_text("nothing saved yet")).to_be_visible()
+
+
 CONTENT: dict[str, Callable] = {
+    "Gold": _gold,
     "Platform": _platform, "Sources": _sources, "Pipeline": _pipeline, "Loads": _loads,
     "Data explorer": _explorer, "Ontology": _ontology, "Discovery": _discovery, "Ask": _ask, "Boards": _boards,
     "BI embed": _bi, "Approvals": _approvals, "Audit": _audit, "Governance": _governance, "Principals": _principals,
