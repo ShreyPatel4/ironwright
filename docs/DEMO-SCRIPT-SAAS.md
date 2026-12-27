@@ -73,10 +73,14 @@ what the agent gathered.
 
 ```bash
 docker compose -f deploy/compose.yaml up --build -d
+docker compose -f deploy/compose.yaml exec api ironwright run --pack all
 docker compose -f deploy/compose.yaml exec -T -e IRONWRIGHT_SEED_PASSWORD=... api \
     python - < scripts/seed_demo.py
 IRONWRIGHT_SEED_PASSWORD=... python scripts/record_demo.py --base http://127.0.0.1:8000
 ```
+
+The second line builds the demo companies. Without it, Rival Co's list says on camera that they have
+no ground truth on this machine.
 
 That writes `media/demo/ironwright-saas-demo.mp4` and its poster. It stops at the first gap, and it
 refuses a film that is more than 25 seconds off the target. Then take the strict xfail off
@@ -92,8 +96,9 @@ write into `media/`.
 | every beat | The compose stack, for the take itself | Me |
 
 The other blockers are gone: the silver draft, tenant actions, the approver's identity from the
-session, and the audit routes. On 25 December 2026 a rehearsal on a local stack (`platform` and
-`worker`, SQLite, local disk) ran all eleven beats with no gap. That take is not the film, because
+session, and the audit routes. On 27 December 2026, at `cd3b9f9`, a rehearsal on a local stack
+(`platform` and `worker`, SQLite, local disk) ran all eleven beats with no gap, 159 s against a limit
+of 175. The demo companies were not built for it. That take is not the film, because
 the captions say "the hosted stack" and it was not one.
 
 One thing happens off camera. A colleague joins by invite and asks for the action, over the real
