@@ -125,6 +125,8 @@ stateDiagram-v2
   sources behind a draft after it was asked for cannot approve it either. If the record does not say
   who did, nobody can, and a new run starts clean. Once something is promoted, a new source joins
   without its SQL. I draft it, and it goes live through a card like any other change.
+  An approval signs how each file is read too: which bytes land in which column. If a layout changes
+  later, no run loads that source until a card that shows the move is approved.
 - **Promoted.** The agent applies the change with the supervisor watching that exact action, using the
   same `act()` order we use today: idempotency, policy, params, preconditions, approval, edits, outbox,
   audit. Nothing irreversible happens before `interrupt()`. The policy starts at deny. An admin gives

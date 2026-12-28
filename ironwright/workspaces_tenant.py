@@ -53,7 +53,7 @@ from .config import (
     write_private,
 )
 from .ingest import drift
-from .legacy import UPLOAD_ENCODINGS, read_source
+from .legacy import UPLOAD_ENCODINGS, read_source, reading
 from .packs import Pack
 from .quality import STRUCTURAL
 from .sqlguard import SqlRejected, guard_select
@@ -86,6 +86,10 @@ class NoSuchSource(WorkspaceError):
 
 class DriftBlocked(WorkspaceError):
     """The latest version cannot run until the spec or the file changes."""
+
+
+class NotApproved(WorkspaceError):
+    """A source is read in a way nobody approved its live model for."""
 
 
 def _bad(msg: str) -> WorkspaceError:
@@ -875,6 +879,80 @@ def add_sources(org_id: str, slug: str, sources: Any, *, models: Any = None, cre
     return {"sources": out, "gated": gated, "not_written": sorted(_models(models)) if gated else []}
 
 
+NOT_AS_APPROVED = ("source {source}: how its file is read changed after a person approved its live model, so a "
+                   "column can now hold something the approved model does not mask. {way_out}")
+NOT_ON_RECORD = ("source {source}: its live model was approved, and I have no record of how the file was read then. "
+                 "Start a run on the Run board, have another admin approve its card, then run again.")
+NOT_FINISHED = ("source {source}: its new model went live and the promotion did not finish. Open its card on the Run "
+                "board and try again, then run again.")
+OLD_ROWS = ("source {source}: the new version was not loaded, and the rows from before were read another way than "
+            "the live model was approved for. I left silver as it was. Upload a version that passes its checks.")
+WAY_OUT = ("Whoever changed it starts a run on the Run board, and another admin approves the card. Then run again. "
+           "If the card does not show this source, draft its silver again first.")
+
+
+def _approved(d: Path) -> dict[str, dict[str, Any] | None]:
+    from .bridge import gate
+    if not (d / "bridge").is_dir():
+        return {}
+    try:
+        return gate.approved_reads(gate.BridgeStore(d / "bridge"))
+    except gate.GateError as e:
+        raise NotApproved(str(e)) from e
+
+
+def _held(d: Path, sources: list[dict[str, Any]]) -> dict[str, str]:
+    """{source: why} for each source no run may load yet. It compares with what was approved and
+    not with the last layout: a drop and a later add would each look harmless."""
+    from .bridge import gate
+    approved = _approved(d)
+    changed = gate.reads_changed(approved, {s["name"]: reading(s) for s in sources})
+    out = {s: (NOT_AS_APPROVED if r["was"] else NOT_ON_RECORD).format(source=s, way_out=WAY_OUT)
+           for s, r in changed.items()}
+    if (d / "bridge").is_dir():
+        models = _read_models(d)
+        try:
+            half = gate.half_live(gate.BridgeStore(d / "bridge"), lambda layer: models.get(layer, {}))
+        except (ValueError, KeyError, TypeError, AttributeError, gate.GateError) as e:
+            raise NotApproved(gate.NO_LEDGER) from e
+        out |= {s["name"]: NOT_FINISHED.format(source=s["name"]) for s in sources if s["name"] in half}
+    return out
+
+
+def _gate_reading(d: Path, pack: Pack) -> dict[str, dict[str, Any] | None]:
+    """The approved readings, once every source is read that way. It also pins the models this
+    run executes. A promotion while it runs would pair new SQL with files read the old way, and
+    nobody approved that pair."""
+    from .bridge.gate_routes import layer_lock
+    with layer_lock(d):
+        held, approved = _held(d, pack.spec["sources"]), _approved(d)
+        pack.pinned_models = {layer: pack.models(layer) for layer in MODEL_LAYERS}
+    if held:
+        raise NotApproved(" ".join(held.values()))
+    return approved
+
+
+def _gate_rows(d: Path, pack: Pack, approved: dict[str, dict[str, Any] | None], report: dict[str, Any]) -> None:
+    """A write that its checks stopped leaves the last loaded rows in place, and silver would be
+    built from them. They count only if they were read the way the live model was approved for.
+    I ask the lake which rows those are: a run that died can leave some that no record names."""
+    from .lake import Lakehouse
+    landed = {w["table"] for w in report["writes"] if w["published"]}
+    stale = []
+    for source in sorted(approved):
+        if f"bronze.{source}" in landed:
+            continue
+        try:
+            last = pc.max(Lakehouse(pack).read(f"bronze.{source}").column("_run_id")).as_py()
+        except NoSuchTableError:
+            continue
+        read_as = {run["run_id"]: run.get("reading") for r in _read_versions(d, source) for run in r["runs"]}
+        if last is not None and (read_as.get(last) is None or read_as[last] != approved[source]):
+            stale.append(OLD_ROWS.format(source=source))
+    if stale:
+        raise NotApproved(" ".join(stale))
+
+
 def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
     """The latest report per source, and every item that touches the accepted ontology.
     Impact is worked out on read, because an ontology can be accepted after the upload."""
@@ -882,6 +960,10 @@ def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
     _ensure_versions(org_id, d)
     ontology, models = _impact_inputs(d)
     sources, impact = {}, []
+    try:
+        held = _held(d, _spec_of(d).get("sources") or [])
+    except NotApproved as e:
+        held = {s["name"]: str(e) for s in _spec_of(d).get("sources") or []}
     for raw in _spec_of(d).get("sources") or []:
         latest = _read_versions(d, raw["name"])[-1]
         report = latest["drift"]
@@ -889,7 +971,7 @@ def drift_overview(org_id: str, slug: str) -> dict[str, Any]:
             report = _assess(org_id, d, raw["name"], latest["source"], latest["upload"], latest["version"],
                              _read_versions(d, raw["name"]))
         report = drift.annotate(report, ontology, models)
-        sources[raw["name"]] = report
+        sources[raw["name"]] = {**report, "held": held.get(raw["name"])}
         impact += [{"source": raw["name"], "version": latest["version"], "kind": i["kind"], "column": i["column"],
                     "severity": i["severity"], "ontology": i["ontology"]} for i in report["items"] if i["ontology"]]
     return {"sources": sources, "ontology_impact": impact}
@@ -939,11 +1021,16 @@ def _gate_drift(org_id: str, d: Path, pack: Pack) -> None:
 
 def _next_run_id(d: Path, pack: Pack) -> str:
     """Later than any run before it, as text, because bronze_x picks max(_run_id).
-    Two runs in one second would otherwise share an id and read as one."""
+    Two runs in one second would otherwise share an id and read as one. The lake is asked too:
+    a run that died before its record was written leaves rows whose id is only there."""
+    from .lake import Lakehouse
     stamp = time.strftime("%Y%m%d%H%M%S")
+    lake = Lakehouse(pack)
     seen = [_report(pack, "migrate").get("run_id", "")]
     for src in pack.spec["sources"]:
         seen += [run["run_id"] for r in _read_versions(d, src["name"]) for run in r["runs"]]
+        with contextlib.suppress(NoSuchTableError):
+            seen += [h["run_id"] or "" for h in lake.history(f"bronze.{src['name']}")]
     last = max(seen)
     return stamp if stamp > last else f"{last}a"
 
@@ -979,11 +1066,12 @@ def _rebuild_bronze(org_id: str, d: Path, pack: Pack, tracer: Any, base_id: str)
         lake.write_wap(f"bronze.{src['name']}", data, [], run_id, "append", tracer)
         with _versions_lock(d):
             record = next(r for r in _read_versions(d, src["name"]) if r["version"] == record["version"])
-            record["runs"] = [{"run_id": run_id, "rows": data.num_rows}]
+            record["runs"] = [{"run_id": run_id, "rows": data.num_rows,
+                               "reading": reading({**record["source"], "name": src["name"]})}]
             _save_version(d, src["name"], record)
 
 
-def _record_runs(d: Path, pack: Pack, report: dict[str, Any]) -> None:
+def _record_runs(d: Path, pack: Pack, report: dict[str, Any], read_as: dict[str, dict[str, Any]]) -> None:
     writes = {w["table"]: w for w in report["writes"]}
     for src in pack.spec["sources"]:
         w = writes.get(f"bronze.{src['name']}")
@@ -991,7 +1079,7 @@ def _record_runs(d: Path, pack: Pack, report: dict[str, Any]) -> None:
             continue
         with _versions_lock(d):
             latest = _loaded_version(_read_versions(d, src["name"]), src)
-            latest["runs"].append({"run_id": report["run_id"], "rows": w["rows"]})
+            latest["runs"].append({"run_id": report["run_id"], "rows": w["rows"], "reading": read_as[src["name"]]})
             latest["source"] = {"format": src["format"], "layout": src["layout"], "columns": src["columns"],
                                 "records": src["records"]}
             _save_version(d, src["name"], latest)
@@ -1087,6 +1175,8 @@ def run_workspace(org_id: str, slug: str, mode: str = "append") -> dict[str, Any
     d = _existing(org_id, slug)
     _ensure_versions(org_id, d)
     pack = load_workspace(org_id, slug)
+    approved = _gate_reading(d, pack)
+    read_as = {s["name"]: reading(s) for s in pack.spec["sources"]}  # before drift takes a column out
     _gate_drift(org_id, d, pack)
     tracer = Tracer(pack.paths.ensure().traces)
     args = argparse.Namespace(seed=None, limit=None, web_dir=None)
@@ -1094,9 +1184,13 @@ def run_workspace(org_id: str, slug: str, mode: str = "append") -> dict[str, Any
     if mode == "full":
         _rebuild_bronze(org_id, d, pack, tracer, run_id)
         run_id = f"{run_id}z"
-    migrated = migrate(pack, tracer, run_id)
+
+    def bronze_landed(report: dict[str, Any]) -> None:
+        # Recorded before any model runs: these rows are in bronze even if a model then fails.
+        _record_runs(d, pack, report, read_as)
+        _gate_rows(d, pack, approved, report)
+    migrated = migrate(pack, tracer, run_id, after_bronze=bronze_landed)
     _save(pack, "migrate", migrated)
-    _record_runs(d, pack, migrated)
     STAGES["reconcile"](pack, tracer, args)
     if pack.ontology:
         STAGES["ontology"](pack, tracer, args)

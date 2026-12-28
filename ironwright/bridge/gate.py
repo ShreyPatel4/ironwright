@@ -132,6 +132,8 @@ class Change:
     note: str = ""
     # Who changed the choices behind this draft after the requester asked for it.
     chosen_by: list[str] = field(default_factory=list)
+    # {source: how its file becomes columns} for each source these models read. See legacy.reading.
+    reads: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -142,8 +144,8 @@ class Change:
 
     def content_hash(self) -> str:
         """What an approval signs. The note is narration, so it is left out.
-        So is an empty chosen_by, or a card from before that field would no longer match."""
-        body = {k: v for k, v in self.to_dict().items() if k != "note" and (k != "chosen_by" or v)}
+        So are an empty chosen_by and reads, or a card from before those fields would no longer match."""
+        body = {k: v for k, v in self.to_dict().items() if k != "note" and (k not in ("chosen_by", "reads") or v)}
         return hashlib.sha256(_j(body).encode()).hexdigest()
 
     def tables(self) -> list[str]:
@@ -575,12 +577,89 @@ def _base(live: dict[str, str], models: dict[str, str]) -> dict[str, str]:
 STALE = "the live models changed after this card was made. Reject it with a reason, and the agent drafts again"
 
 
+STALE_READING = ("another way to read a file was approved after this card was made, and this card would undo it. "
+                 "Reject it with a reason, and the agent drafts again")
+
+
 def moved(card: dict[str, Any], live: dict[str, str], models: dict[str, str]) -> bool:
     """Would this change overwrite something nobody saw on the card? A table that already
     holds the change itself does not count, so a promotion that died halfway can finish."""
     was, now = card.get("base") or {}, _base(live, models)
     new = {model_table(n): hashlib.sha256(sql.encode()).hexdigest() for n, sql in models.items()}
     return any(now[t] not in (was.get(t), new[t]) for t in now)
+
+
+NO_LEDGER = "the record of what was approved cannot be read, so I change nothing and load nothing"
+
+
+def approved_reads(store: BridgeStore) -> dict[str, dict[str, Any] | None]:
+    """{source: the reading a person approved its live model for}, from the promotions in the order
+    they happened. None where a model went live and no reading is on record for it: a card or a
+    promotion from before readings were kept, or a promotion whose row is gone."""
+    return _promotions(store)[0]
+
+
+def _promotions(store: BridgeStore) -> tuple[dict[str, dict[str, Any] | None], dict[str, float]]:
+    """(the approved readings, when each source was last promoted)."""
+    try:
+        return _read_promotions(store)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise GateError(NO_LEDGER) from e
+
+
+def _read_promotions(store: BridgeStore) -> tuple[dict[str, dict[str, Any] | None], dict[str, float]]:
+    out: dict[str, dict[str, Any] | None] = {}
+    last: dict[str, float] = {}     # when each source was last promoted with a row to show for it
+    runs = {r["run_id"]: r for r in store.runs()}
+
+    def live_since(run: dict[str, Any]) -> float | None:
+        return max((h["ts"] for h in run["history"] if h["to"] == State.PROMOTED), default=None)
+
+    promoted = set()
+    for row in store._lines("idempotency.jsonl"):
+        if row["key"].startswith("promote:"):
+            done = row["result"]
+            promoted.add(done["run_id"])
+            reads = {**dict.fromkeys(map(model_table, done["files"])), **(done.get("reads") or {})}
+            out.update(reads)
+            # The row's own time. A row from before it had one counts only once its run said so.
+            at = done.get("ts") or (live_since(runs[done["run_id"]]) if done["run_id"] in runs else None)
+            last.update(dict.fromkeys(reads, at or 0))
+    for run in runs.values():
+        at = live_since(run)
+        if run["run_id"] not in promoted and at is not None:
+            out.update({t: None for t in run["tables"] if last.get(t, 0) < at})
+    return out, last
+
+
+def _read_base(approved: dict[str, dict[str, Any] | None], reads: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    return {s: approved[s] for s in reads if s in approved}
+
+
+def reading_moved(store: BridgeStore, card: dict[str, Any], reads: dict[str, dict[str, Any]]) -> bool:
+    """Was another reading approved since this card was made? The SQL can be the same, so moved()
+    does not see it, and the card says nothing about the reading it would bring back."""
+    was, now = card.get("read_base") or {}, _read_base(approved_reads(store), reads)
+    return any(now[s] != reads[s] and (s not in was or now[s] != was[s]) for s in now)
+
+
+def half_live(store: BridgeStore, live: Callable[[str], dict[str, str]]) -> set[str]:
+    """The sources of an approved change that wrote its models and died before its row. A later
+    promotion of the same source settles it, so a card nobody can finish holds nothing for good."""
+    out: set[str] = set()
+    _, last = _promotions(store)
+    for run in store.runs():
+        if run["state"] == State.APPROVED and not store.idempotent(f"promote:{run['run_id']}:{run['content_hash']}"):
+            if partly_live(store.card(run["card_id"]), live(run["layer"]), run["change"]["models"]):
+                since = run.get("wrote_at") or float("inf")  # its last try to write, not its approval
+                out |= {s for s in run["change"].get("reads") or run["tables"] if last.get(s, 0) < since}
+    return out
+
+
+def reads_changed(approved: dict[str, dict[str, Any] | None], reads: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """{source: {was, now}} for each source with an approved model that is now read another way."""
+    return {s: {"was": approved[s], "now": now} for s, now in sorted(reads.items())
+            if s in approved and approved[s] != now}
 
 
 def package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[str, Any],
@@ -613,6 +692,8 @@ def _package_card(store: BridgeStore, run_id: str, staged: Staged, scores: dict[
             "content_hash": run["content_hash"], "tables": run["tables"],
             "diff": _diff(live_models, change["models"]),
             "base": _base(live_models, change["models"]),
+            "read_base": _read_base(approved_reads(store), change.get("reads") or {}),
+            "reads_changed": reads_changed(approved_reads(store), change.get("reads") or {}),
             "samples": staged.samples(pii),
             "staged": {"schema": staged.schema, "inputs": staged.inputs, "tables": staged.tables,
                        "errors": staged.errors},
@@ -647,10 +728,12 @@ def _check_decider(by: str, role: str, card: dict[str, Any], approving: bool) ->
         raise GateError("the requester cannot approve their own change")
     if approving and UNKNOWN in (card.get("chosen_by") or []):
         raise GateError("what this draft is made from changed after it was asked for, and I have no record of who "
-                        "changed it, so nobody can approve it. Start a new run")
+                        "changed it, so nobody can approve it. Start a new run. If the new card says the same, put the approved "
+                        "layout back and change it again")
     if approving and by in (card.get("chosen_by") or []):
         raise GateError("you changed the choices or the sources this draft was made from, so you cannot approve it. Another admin "
-                        "can. Or start a new run yourself, and let someone else approve that one")
+                        "can. Or start a new run yourself, and let someone else approve that one. If you both changed how a file "
+                        "is read, put the approved layout back first, and let one of you make the whole change")
     if role not in ROLES or not at_least(role, APPROVER_ROLE):
         raise GateError(f"approving a promotion needs the {APPROVER_ROLE} role")
 
@@ -855,8 +938,12 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
             refuse("approval", "the approval signed another hash")
         if live is not None and moved(card, live(change.layer), change.models):
             refuse("approval", STALE)  # the person approved a diff against models that are gone
+        if reading_moved(store, card, change.reads):
+            refuse("approval", STALE_READING)
         # 6. edits
         steps.append("edits")
+        # If it dies between here and its row, this says when its models may have gone live.
+        store.put_run({**store.run(run_id), "wrote_at": time.time()})
         writer(change.layer, dict(change.models))
         # 7. outbox
         steps.append("outbox")
@@ -870,7 +957,8 @@ def _promote(store: BridgeStore, run_id: str, policy: dict[str, Any], live_dir: 
                           content_hash=change.content_hash(), files=sorted(change.models), outbox=ob["id"],
                           evidence=ev.get("evidence", []))
         result = {"status": "promoted", "steps": steps, "run_id": run_id, "approved_by": d["by"],
-                  "files": sorted(change.models), "audit_seq": row["seq"], "outbox": ob["id"]}
+                  "files": sorted(change.models), "audit_seq": row["seq"], "outbox": ob["id"],
+                  "reads": change.reads, "ts": time.time()}
         store.remember(key, result)
         transition(store, run_id, State.PROMOTED, actor=actor, approved_by=d["by"])
         sp.set(status="promoted")
