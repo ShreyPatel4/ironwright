@@ -136,6 +136,28 @@ New on this build: the Gold screen and the Run board. A review of the two found 
 
 **Verdict: every P0 and P1 of this report is closed in the code except the site's half of QA-04. Still not ready to launch until that is done and these series are on main with CI green.**
 
+## Re-run, 27 December 2026
+
+I ran the walk on `46e8495`: main `9a92eef` with the layout fix (#62) on top, which was not merged when I ran it. Same setup: SQLite, local disk, headless Chromium, both widths, axe-core 4.10.2. The walk never reached the layout fix itself: it made no silver draft, card or promotion. The proof for #62 is its own tests and CI.
+
+| What | Result |
+|---|---|
+| The walk | 10 of 10 passed. I ran it in two parts of five, and then the part with the views a second time with the demo packs built. In that repeat every view on the tenant workspace and the five demo packs opened with no error and no refused call. One button was refused with a plain reason: `Draft silver from the silver draft`, on a workspace with no draft yet (422). No server error in the logs |
+| QA-01 #51, QA-02 #52 | Fixed on 23 December. Not looked at again here, CI holds their tests |
+| QA-03 #53 | Fixed. 120 reads on each of two demo packs, 12 at a time: 240 answers of 200 |
+| QA-05 #55 | Fixed. Eight spaces, `password`, twelve spaces, `passwordpassword` and sixteen times `a` are all refused, each with a reason |
+| QA-06 #56 | Fixed. Back, Forward, reload and `/console/#ask` go where they should, and the walk fails if they do not |
+| QA-04 #54 | **Still open through coconutlabs.org.** Needs the site's half. Not tested again |
+| QA-16 | **Still open.** `select-name`, `label` and `aria-required-children`, all critical, and `scrollable-region-focusable`, serious, on Training |
+| QA-17 | **Still open.** A run takes 2.3 to 3.3 s and accept to Ask 2.9 to 6.9 s. Profile to Map took 2.6 s for the 50k-row file, which is also the top of both ranges. Other tests ran on the same machine, so read these as rough |
+| QA-18 | **Still open here.** One em dash in the shipped console. The demo branch (#44) removes it |
+
+If the demo packs are not built, Loads and Agents on them answer 404 with `run the pipeline first`. My first pass hit that, because I had not run `ironwright run --pack all` as the deploy guide says. It was my setup and not a defect.
+
+Not covered here: Postgres, compose, the object store and a real proxy. CI's `hosted-smoke`, `e2e` and `cf-check` jobs were green on `46e8495`.
+
+**Verdict: not ready to launch yet, and the list is short.** The P0 is closed, and so is every P1 except the site's half of QA-04. That half and the layout fix (#62) must land before a customer gets in. The accessibility findings are P2, and I would fix them early.
+
 ## Cross-ticket asks
 
 - G2 and G6 both need a rebase onto main, and whoever merges second must run `ruff check --select F821` and `tests/test_console_actions.py` on the result.
