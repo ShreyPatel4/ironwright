@@ -60,9 +60,12 @@ def test_an_unknown_email_locks_the_same_way_with_the_same_words(client, owner):
 
 def test_the_lock_lifts_after_15_minutes(client, owner, monkeypatch):
     start = auth._now()
+    monkeypatch.setattr(auth, "_now", lambda: start)  # stands still, so slow sign-ins change nothing
     for _ in range(10):
         attempt(client)
-    monkeypatch.setattr(auth, "_now", lambda: start + 15 * MINUTE + 1)
+    monkeypatch.setattr(auth, "_now", lambda: start + 15 * MINUTE - 1)
+    assert attempt(client, password=PASSWORD).status_code == 429
+    monkeypatch.setattr(auth, "_now", lambda: start + 15 * MINUTE)
     assert attempt(client, password=PASSWORD).status_code == 200
 
 
