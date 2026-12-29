@@ -27,7 +27,7 @@ export default function RunStep({ journey, advance }) {
   return (
     <>
       <h2>Run</h2>
-      <p className="sub">Bronze, silver and gold, in the background. I check structure and reconciliation.
+      <p className="sub">Bronze and silver, in the background. I check structure and reconciliation.
         There is no planted ground truth in your files, so the level stays L1 and I say so.</p>
       {!workspace && <p className="note">There is nothing to run until the workspace exists.</p>}
       {workspace && !jobId && !writable && <p className="note">Nobody has run this workspace yet.</p>}
