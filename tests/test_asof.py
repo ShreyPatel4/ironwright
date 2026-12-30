@@ -35,8 +35,9 @@ def client(tmp_path_factory):
 
 
 def _versioned_object() -> tuple[str, str, list[tuple]]:
-    """A (type, id) with 2+ history versions whose props differ, plus its
-    full history. Agents mutate objects; if this run left none with two
+    """A (type, id) that still exists, with 2+ history versions whose props
+    differ, plus its full history. (A removed object ends in a version with no
+    props; tests/test_compensation.py reads those.) Agents mutate objects; if this run left none with two
     differing versions, drive one mutation through Ontology.act with a
     principal the pack's policy permits (category managers may act)."""
     from ironwright.ontology.runtime import Ontology
@@ -48,7 +49,7 @@ def _versioned_object() -> tuple[str, str, list[tuple]]:
     try:
         row = ont.store.con.execute(
             "select a.type, a.id from object_history a join object_history b "
-            "using (type, id) where a.version <> b.version and a.props <> b.props "
+            "using (type, id) join objects o using (type, id) where a.version <> b.version and a.props <> b.props "
             "order by a.type, a.id limit 1").fetchone()
         if row is None:
             item = ont.store.con.execute(

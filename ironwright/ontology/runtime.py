@@ -353,7 +353,8 @@ class Ontology:
                                      action_run=run, objects=objs)
                     counts["delivered"] += 1
                 else:
-                    # compensate: restore every edited object to its before-image
+                    # compensate: restore every edited object to its before-image, and take back
+                    # what the action created. Those are the touched objects with no before-image.
                     for oid, props in before.items():
                         t = self.store.find_type(oid)
                         if t:
@@ -362,10 +363,14 @@ class Ontology:
                             if "_prov" in cur:
                                 restored["_prov"] = cur["_prov"]
                             self.store.upsert(t, oid, restored, cur.get("_title", oid), "compensation", run)
-                    sp.event("compensated", objects=len(before))
+                    created = [o for o in objs if o["id"] not in before]
+                    for o in created:
+                        self.store.remove(o["type"], o["id"], "compensation", run)
+                    sp.event("compensated", objects=len(before), removed=len(created))
                     sp.status = "error"
                     self.store.audit(actor="outbox.worker", action=f"compensate:{system}", status="compensated",
-                                     action_run=run, objects=objs, after=before)
+                                     action_run=run, objects=objs,
+                                     after={**before, **{o["id"]: None for o in created}})
                     counts["failed_compensated"] += 1
         db.close()
         return counts
