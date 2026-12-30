@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import time
 import uuid
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,10 @@ from .quality import CheckResult, blocking_failures, record_checks, run_checks
 from .tracing import Tracer
 
 LAYERS = ("bronze", "silver", "gold")
+
+# An overwrite deletes first, and the first one ever on a table finds nothing to delete. That is
+# the normal case here, and it is the first thing a new user would read.
+warnings.filterwarnings("ignore", message="Delete operation did not match any records", category=UserWarning)
 
 
 @dataclass(frozen=True)

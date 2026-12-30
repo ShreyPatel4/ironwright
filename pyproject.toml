@@ -3,7 +3,9 @@ name = "ironwright"
 version = "0.1.0"
 description = "Legacy to lakehouse to ontology to agents: an end-to-end, multi-industry modernization showcase that runs for free on a laptop."
 readme = "README.md"
-requires-python = ">=3.10"
+# 3.15 is out, and some dependencies have no wheels for it yet, so an install there ends in a C
+# compiler error. The cap makes uv pick a version that works, and pip say why it will not.
+requires-python = ">=3.10,<3.15"
 authors = [{ name = "Shrey Patel", email = "shrey@shreypatel.dev" }]
 license = { text = "MIT" }
 dependencies = [

@@ -4,6 +4,27 @@ I built Ironwright to show one thing end to end: how you take a company that run
 (mainframe files, aging databases, CSV drops) and get it to a point where AI agents can make real
 business decisions on top of it, safely.
 
+![A recorded run of ironwright demo. A made-up bank's old files are loaded, compared with the old reports and joined. The agent wants to close an alert, policy refuses, it recommends closing instead, a simulated person approves, and the write to the old system is queued.](media/demo.svg)
+
+That is a real run at its real speed, on a 4 core Linux machine. `python scripts/record_demo.py` records it again.
+
+## Try it
+
+You need [uv](https://docs.astral.sh/uv/) and git. No clone, no Docker, no API key, no account:
+
+```bash
+uvx --from git+https://github.com/ShreyPatel4/ironwright ironwright demo
+```
+
+In a clean container with 4 cores and nothing but uv and git, that took 33 seconds, downloads included. It writes
+one folder, `data/`, where you run it, and about 700 MB of packages in uv's cache (`uv cache clean` empties it).
+To keep the command, use `uv tool install git+https://github.com/ShreyPatel4/ironwright`.
+
+Nothing to install at all: [click through a recorded run](https://www.coconutlabs.org/projects/ironwright/demo)
+in your browser.
+
+## The five companies
+
 It's not one demo. It's one engine and five mock businesses, each with its own legacy mess,
 its own ontology and its own agent:
 
@@ -15,16 +36,15 @@ its own ontology and its own agent:
 | `insurance_claims` | Granite Mutual | Fast track this claim, send it to coverage review, or refer it to SIU? |
 | `insurance_policy` | Quillback Casualty | Was this loss covered on the loss date, or does a person need to review the coverage? |
 
-Everything runs on a laptop for $0. No Docker, no API keys, no cloud account.
-
 There is also a team version, not deployed anywhere yet. You can run it yourself. A team signs up, uploads exports from their old systems, and gets
 the same gated pipeline over their own files. A second org on the same server gets a 404 on all of it.
 
-## Quickstart: your own files, from a fresh clone
+## Your own files, from a fresh clone
 
-You need [uv](https://docs.astral.sh/uv/) and node. From a fresh clone of this repo:
+You need uv and node:
 
 ```bash
+git clone https://github.com/ShreyPatel4/ironwright && cd ironwright
 uv sync
 (cd console && npm ci && npm run build)   # dist/ is not in git, so a clone has no console until now
 
@@ -38,6 +58,8 @@ and serves anyway.
 Open http://127.0.0.1:8000/console/ and press Sign up. That makes your org and you are its owner.
 There is no account to seed. The wizard then takes you through upload, profile, map, run and ontology
 to a grounded answer in Ask.
+
+No export at hand? Upload the two small files in `tests/fixtures/ingest/join/`, `customers.csv` and `orders.csv`.
 
 When the next export arrives, open Sources. Upload a new version and I show you what changed. A change
 that would break the run stops it, and Ask keeps serving the last good data until you update the spec
@@ -121,13 +143,16 @@ sequenceDiagram
 
 ## Run the demo companies
 
+From a clone, with Python 3.10 to 3.14:
+
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-ironwright run --pack all          # generate, migrate, reconcile, ontology, agents, evals, export
-ironwright trace --pack retail     # print the nested span tree of the latest agent run
-make demo                         # serve the web demo on http://localhost:8001
+ironwright demo --pack retail      # one company in plain words
+ironwright run --pack all          # all five, every check: generate, migrate, reconcile, ontology, agents, evals, export
+ironwright trace --pack retail     # the nested span tree of one agent run
+make demo                         # run all five, then serve the web demo on http://localhost:8001
 ironwright serve --pack banking_aml   # REST API on :8000 (try the X-Principal header)
 ironwright mcp --pack retail          # MCP server: tools are generated from ontology.yaml
 pytest -q                         # every pack must pass every eval layer
