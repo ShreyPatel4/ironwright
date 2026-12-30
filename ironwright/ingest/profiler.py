@@ -18,6 +18,7 @@ import difflib
 import io
 import json
 import re
+import unicodedata
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -69,7 +70,11 @@ NULL_TOKENS = {"", "null", "n/a", "0000-00-00"}
 _BOOL_PAIRS = ({"y", "n"}, {"yes", "no"}, {"t", "f"}, {"true", "false"})
 _INT = re.compile(r"[+-]?\d+")
 _DECIMAL = re.compile(r"[+-]?(\d*)\.(\d+)")
-_MONEY = re.compile(r"[+-]?[$€£]?[+-]?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?")
+# The silver cast runs these two patterns as SQL, so what I count here is what it reads. A
+# leading zero is an id, and a comma has to group by three: €12,50 is a decimal comma.
+MONEY = r"(?:[+-]?[$€£]?|[$€£][+-])(0|[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]*)(?:\.([0-9]+))?"
+NUMBER = r"[+-]?(0|[1-9][0-9]*)(?:\.([0-9]+))?"
+_MONEY, _NUMBER = re.compile(MONEY), re.compile(NUMBER)
 _MONEY_SYMBOLS = "$€£"
 # A cleaning cast may lose this share of the values and no more. They read as null in silver.
 _MIN_CAST_COVER = 0.95
@@ -83,6 +88,8 @@ _KEY_NAME = re.compile(r"(^|_)(id|key|nbr|no|num|number|code)$")
 _KEY_SUFFIX = re.compile(r"_(id|key|nbr|no|num|number|code)$")
 _GENERATED_NAME = re.compile(r"(field|col)_\d+")
 _TRAILING_NUMBER = re.compile(r"_?\d+$")
+_PADDED = re.compile(r"[/.-]\s")  # 1/ 4/2026: Python reads it, and the SQL that has to does not
+_NAME_WITH_UNIT = re.compile(r"[A-Za-z_][\w .#/()$€£-]*")
 _HEADER_CELL = re.compile(r"[A-Za-z_][\w .#/()-]*")
 
 # Earlier wins a tie. Month first over day first is a choice, and the column says so.
@@ -111,6 +118,28 @@ def snake(raw: str, fallback: str) -> str:
     if s[0].isdigit():
         s = f"c_{s}"[:_NAME_CHARS]
     return f"{s}_" if s in _RESERVED else s
+
+
+# Letters that Unicode does not take apart into a plain letter and a mark.
+_FOLDS = str.maketrans({"ß": "ss", "ẞ": "SS", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O",
+                        "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D", "þ": "th", "Þ": "TH", "ı": "i",
+                        "™": " ", "℠": " "})  # or a brand name would end in tm
+
+
+def fold(raw: str) -> str:
+    """Accented Latin letters as plain ones. Other scripts pass through."""
+    apart = unicodedata.normalize("NFKD", raw.translate(_FOLDS))
+    return "".join(c for c in apart if not unicodedata.category(c).startswith("M"))
+
+
+def _readable_names(names: list[str], sources: list[str]) -> list[str | None]:
+    """A better name for each column whose header lost letters: Prïce is pr_ce in bronze and
+    price reads better. Only a suggestion, and silver is where it lands. Bronze names stay as
+    they are, because a name that depends on the headers around it can change its column from
+    one file to the next."""
+    better = [snake(fold(s), n) if fold(s) != s else n for n, s in zip(names, sources)]
+    taken = Counter(better) + Counter(names)
+    return [b if b != n and taken[b] == 1 else None for b, n in zip(better, names)]
 
 
 def unique_names(names: Iterable[str]) -> list[str]:
@@ -150,17 +179,19 @@ def _decode(raw: bytes, cut: bool) -> tuple[str, str, float, str]:
 # ----------------------------------------------------------- type inference
 
 
-def _parse(value: str, fmt: str) -> bool:
+def _parse(value: str, fmt: str, first: int = 1900, last: int = 2100) -> bool:
+    if _PADDED.search(value):
+        return False
     try:
-        return 1900 <= datetime.strptime(value, fmt).year <= 2100  # noqa: DTZ007 - shape check, no time zone in play
+        return first <= datetime.strptime(value, fmt).year <= last  # noqa: DTZ007 - shape check, no time zone in play
     except ValueError:
         return False
 
 
-def _greedy_cover(counts: Counter[str], formats: Iterable[str]) -> tuple[dict[str, int], set[str]]:
+def _greedy_cover(counts: Counter[str], formats: Iterable[str], *years: int) -> tuple[dict[str, int], set[str]]:
     """(the formats that explain the most values, the values none explain). Greedy by
     rows covered, list order breaking a tie."""
-    fits = {f: {v for v in counts if _parse(v, f)} for f in formats}
+    fits = {f: {v for v in counts if _parse(v, f, *years)} for f in formats}
     left = set(counts)
     out: dict[str, int] = {}
     while left:
@@ -216,43 +247,57 @@ def _temporal(counts: Counter[str], name: str) -> dict[str, Any] | None:
     return None
 
 
-def _partly_temporal(counts: Counter[str], name: str) -> dict[str, Any] | None:
+MIN_YEAR = 1000  # 9999-12-31 is how many systems say "no end", and year 26 is a misread 2026
+
+
+def _date_share(counts: Counter[str], name: str) -> tuple[dict[str, int], set[str]] | None:
+    """({date format: values it explains}, the values left over), for a column where some
+    values are dates and some are not. None when a sample says
+    it is not worth trying them all."""
+    formats = [*_DATE_FORMATS, _COMPACT_DATE] if _DATE_NAME.search(name) else list(_DATE_FORMATS)
+    values = list(counts)
+    picked = {**dict(counts.most_common(20)), **{v: counts[v] for v in values[::len(values) // 200 + 1]}}
+    sample = Counter(picked)
+    left = _greedy_cover(sample, [*formats, *_TIMESTAMP_FORMATS], MIN_YEAR, 9999)[1]
+    # By rows and by distinct values: one repeated "tbd" can outweigh a column of dates.
+    if 2 * sum(sample[v] for v in left) > sum(sample.values()) and 2 * len(left) > len(sample):
+        return None
+    return _greedy_cover(counts, formats, MIN_YEAR, 9999)
+
+
+def _partly_temporal(found: dict[str, int], total: int, kind: str = "date") -> dict[str, Any] | None:
     """Almost every value is a date. The few that are not read as null in silver, and
     the decision says how many, so a human can refuse the cast."""
-    total = sum(counts.values())
-    formats = [*_DATE_FORMATS, _COMPACT_DATE] if _DATE_NAME.search(name) else list(_DATE_FORMATS)
-    head = Counter(dict(list(counts.items())[:20]))
-    if 2 * sum(_greedy_cover(head, formats)[0].values()) < sum(head.values()):
-        return None
-    found = _greedy_cover(counts, formats)[0]
+    formats = [*_DATE_FORMATS, _COMPACT_DATE, *_TIMESTAMP_FORMATS]
     covered = sum(found.values())
-    if covered / total < _MIN_CAST_COVER:
+    if not found or covered / total < _MIN_CAST_COVER:
         return None
     fmt = max(found, key=lambda f: (found[f], -formats.index(f)))
     unparsed = total - covered
-    return {"type": "date", "format": fmt, "formats": found,
+    return {"type": kind, "format": fmt, "formats": found,
             "cleaning": {"kind": "date_formats", "covers": round(covered / total, 4), "unparsed": unparsed},
             "confidence": round(found[fmt] / total, 4),
-            "reason": f"{covered} of {total} values parse as a date, under {len(found)} formats.{_lost(unparsed)}"}
+            "reason": f"{covered} of {total} values parse as a {kind}, under {len(found)} format{'' if len(found) == 1 else 's'}.{_lost(unparsed)}"}
+
+
+def _amounts(counts: Counter[str], pattern: re.Pattern[str]) -> tuple[int, int, int]:
+    """(values that read as an amount, widest whole part, widest scale)."""
+    fits = {v: m for v in counts if (m := pattern.fullmatch(v))}
+    return (sum(counts[v] for v in fits),
+            max((len(m.group(1).replace(",", "")) for m in fits.values()), default=0),
+            max((len(m.group(2) or "") for m in fits.values()), default=0))
+
+
+def _has_symbol(counts: Counter[str]) -> bool:
+    return any(s in v for v in counts for s in _MONEY_SYMBOLS if _MONEY.fullmatch(v))
 
 
 def _currency(counts: Counter[str]) -> dict[str, Any] | None:
     """Money with a symbol somewhere in the column. With no symbol, a comma could be a
     decimal comma, so 1,234 stays a string. A leading zero means an id, as it does in _numeric."""
     total = sum(counts.values())
-    covered = whole = scale = 0
-    symbol = False
-    for v, n in counts.items():
-        m = _MONEY.fullmatch(v)
-        if not m:
-            continue
-        digits = m.group(1).replace(",", "")
-        if len(digits) > 1 and digits[0] == "0":
-            continue
-        covered += n
-        symbol = symbol or any(s in v for s in _MONEY_SYMBOLS)
-        whole, scale = max(whole, len(digits)), max(scale, len(m.group(2) or ""))
-    if not symbol or covered / total < _MIN_CAST_COVER or whole + scale > _MAX_PRECISION:
+    covered, whole, scale = _amounts(counts, _MONEY)
+    if not _has_symbol(counts) or covered / total < _MIN_CAST_COVER or whole + scale > _MAX_PRECISION:
         return None
     unparsed = total - covered
     return {"type": f"decimal({max(_CLEANED_PRECISION, whole + scale)},{scale})",
@@ -290,6 +335,42 @@ def _numeric(values: list[str]) -> dict[str, Any] | None:
     return {"type": "int", "confidence": 0.95, "reason": "Every value is a whole number with no leading zeros."}
 
 
+def _nearly(counts: Counter[str], name: str, share: tuple[dict[str, int], set[str]] | None) -> dict[str, Any] | None:
+    """The type most values have, in a column I keep as text. Too many do not fit for me to
+    cast it, so I say what I saw, and a human who picks that type on Map gets a cast that
+    reads these values and no others."""
+    total = sum(counts.values())
+    if share:
+        dates, left = share
+        times = _greedy_cover(Counter({v: counts[v] for v in counts if v in left}), _TIMESTAMP_FORMATS, MIN_YEAR, 9999)[0]
+        fits = sum(dates.values()) + sum(times.values())
+        if 2 * fits > total:
+            return {"type": "timestamp" if times else "date", "kind": "date_formats", "formats": {**dates, **times},
+                    "fits": fits, "of": total}
+    if _KEY_NAME.search(name):
+        return None  # an id that is often digits is still an id
+    symbol = _has_symbol(counts)
+    fits, whole, scale = _amounts(counts, _MONEY if symbol else _NUMBER)
+    if 2 * fits <= total or fits == total or whole + scale > _MAX_PRECISION:
+        return None
+    if symbol or scale or whole >= _INT64_DIGITS:
+        return {"type": f"decimal({max(_CLEANED_PRECISION, whole + scale)},{scale})",
+                "kind": "currency" if symbol else "number", "fits": fits, "of": total}
+    return {"type": "int", "kind": "number", "fits": fits, "of": total}
+
+
+def _kept_as_text(near: dict[str, Any]) -> str:
+    fits, total, rest = near["fits"], near["of"], near["of"] - near["fits"]
+    n = len(near.get("formats") or ())
+    what = {"date_formats": f"parse as a {near['type']}, under {n} format{'' if n == 1 else 's'}",
+            "currency": "read as money once the symbol and the commas go"}.get(near["kind"], "are plain numbers")
+    out = (f"{fits} of {total} values {what}. The other {rest} {'does' if rest == 1 else 'do'} not, so I keep the text. "
+           f"Choose {near['type']} on Map and {'that one reads' if rest == 1 else f'those {rest} read'} as null in silver.")
+    if any(f in _ORDER_PAIRS or f in _ORDER_PAIRS.values() for f in near.get("formats") or ()):
+        out += " A date that fits month first and day first would read as month first."
+    return out
+
+
 def _infer(counts: Counter[str], name: str) -> dict[str, Any]:
     values = list(counts)
     if not values:
@@ -301,8 +382,21 @@ def _infer(counts: Counter[str], name: str) -> dict[str, Any]:
     temporal = _temporal(counts, name)
     if temporal:
         return temporal
-    return (_numeric(values) or _currency(counts) or _partly_temporal(counts, name)
-            or {"type": "string", "confidence": 0.8, "reason": "Some values fit no narrower type, so string keeps every byte."})
+    amount = _numeric(values) or _currency(counts)
+    if amount:
+        return amount
+    share = _date_share(counts, name)
+    mostly = _partly_temporal(share[0], sum(counts.values())) if share else None
+    if mostly:
+        return mostly
+    near = _nearly(counts, name, share)
+    if near and "formats" in near:  # days and times in one column
+        mostly = _partly_temporal(near["formats"], near["of"], near["type"])
+        if mostly:
+            return mostly
+    if near:
+        return {"type": "string", "confidence": 0.8, "near": near, "reason": _kept_as_text(near)}
+    return {"type": "string", "confidence": 0.8, "reason": "Some values fit no narrower type, so string keeps every byte."}
 
 
 def _normal(value: str) -> str:
@@ -347,6 +441,11 @@ def _profile_column(name: str, source: str, cells: list[str]) -> tuple[dict[str,
 # ----------------------------------------------------------------- headers
 
 
+def _reads_as_names(cells: list[str], cell: re.Pattern[str] = _HEADER_CELL) -> bool:
+    return (all(cell.fullmatch(fold(c)) for c in cells)
+            and len({c.lower() for c in cells}) == len(cells))
+
+
 def _is_header(first: list[str], rest: list[list[str]]) -> tuple[bool, float, str]:
     """Is the first row names rather than data? Strong when a typed column sits
     under a cell that does not fit the type. Weak when everything is text."""
@@ -357,13 +456,16 @@ def _is_header(first: list[str], rest: list[list[str]]) -> tuple[bool, float, st
         return False, 0.9, "The first row holds a number, so it is data."
     if any(_temporal(Counter([c]), "date") for c in cells if c):
         return False, 0.9, "The first row holds a date, so it is data."
-    for i, c in enumerate(cells):
-        below = Counter(r[i].strip() for r in rest if i < len(r) and r[i].strip().lower() not in NULL_TOKENS)
-        if c and below and _infer(below, "")["type"] != "string":
-            return True, 0.95, "The first row is text above a column of typed values."
     while cells and not cells[-1]:  # a header that ends in a delimiter is still a header
         cells.pop()
-    if all(_HEADER_CELL.fullmatch(c) for c in cells) and len({c.lower() for c in cells}) == len(cells):
+    for i, c in enumerate(cells):
+        below = Counter(r[i].strip() for r in rest if i < len(r) and r[i].strip().lower() not in NULL_TOKENS)
+        under = _infer(below, "") if c and below else {"type": "string"}
+        if under["type"] != "string":
+            return True, 0.95, "The first row is text above a column of typed values."
+        if "near" in under and _reads_as_names(cells, _NAME_WITH_UNIT):
+            return True, 0.8, "The first row reads like names above a column where most values share a type."
+    if _reads_as_names(cells):
         return True, 0.6, "Every column is text, so this is weaker: the first row looks like distinct names."
     return False, 0.6, "The first row does not look like distinct names."
 
@@ -410,7 +512,13 @@ def _sniff_delimiter(text: str) -> tuple[str, float] | None:
     return (best[3], best[0]) if best else None
 
 
-def _profile_delimited(name: str, text: str, delimiter: str, cut: bool) -> dict[str, Any] | None:
+NO_ROWS = ("The file has column names and no rows under them. Upload an export that holds rows. "
+           "If that line is data, put a line of column names above it.")
+NO_ROWS_THAT_FIT = ("The file has column names, and no line under them has the same number of fields. "
+                    "Check the delimiter and the quotes in the export.")
+
+
+def _profile_delimited(name: str, text: str, delimiter: str, cut: bool, loaded: bool = False) -> dict[str, Any] | None:
     rows = _read(text, delimiter)
     if not rows:
         return None
@@ -423,13 +531,21 @@ def _profile_delimited(name: str, text: str, delimiter: str, cut: bool) -> dict[
     first = rows[0][1]
     body = rows[1:] if header else rows
     trailer = named = 0
-    declared = None
+    says = None
     if not cut:
         while body and trailer < _MAX_TRAILER and csv_trailer_record(body[-1][1], width):
             named += bool(_TRAILER.match(body[-1][1][0]))
-            declared = declared if declared is not None else declared_rows([" ".join(body[-1][1])])
+            says = says if says is not None else declared_rows([" ".join(body[-1][1])])
             body = body[:-1]
             trailer += 1
+    cells = [c.strip() for c in first]
+    while cells and not cells[-1]:
+        cells.pop()
+    names_only = not header and len(body) == 1 and len(cells) > 1 and _reads_as_names(cells)
+    # "Total Wine,Rome" under the names is a store. "TOTAL,,42" is not.
+    stores = any(len(c) == width and any(_HEADER_CELL.fullmatch(fold(x.strip())) for x in c[1:]) for _, c in rows[len(rows) - trailer:])
+    if not loaded and not stores and (names_only or (header and not body)):
+        return {"error": NO_ROWS if named == trailer else NO_ROWS_THAT_FIT}
     bad = [line for line, c in body if len(c) != width]
     good = [c for _, c in body if len(c) == width]
     truncated = cut or len(good) > MAX_ROWS
@@ -440,7 +556,7 @@ def _profile_delimited(name: str, text: str, delimiter: str, cut: bool) -> dict[
     return {"format": "csv", "layout": {"delimiter": delimiter, "header": header}, "header_confidence": conf,
             **({"empty_trailing_columns": list(range(width - dropped + 1, width + 1))} if dropped else {}),
             "header_reason": reason, "rows": len(good), "truncated": truncated, "leader_rows": leader, "trailer_rows": trailer,
-            "trailer_by_name": named, "declared_rows": declared, "bad_rows": {"count": len(bad), "lines": bad[:_MAX_BAD_LINES]},
+            "trailer_by_name": named, "declared_rows": says, "bad_rows": {"count": len(bad), "lines": bad[:_MAX_BAD_LINES]},
             "_cells": good, "_names": names, "_sources": sources}
 
 
@@ -572,7 +688,7 @@ def _candidate_keys(columns: list[dict[str, Any]], rows: int, truncated: bool) -
     return sorted(found, key=lambda k: -k["confidence"])
 
 
-def _profile_file(name: str, raw: bytes) -> tuple[dict[str, Any], dict[str, tuple[int, set[str]]]]:
+def _profile_file(name: str, raw: bytes, loaded: bool = False) -> tuple[dict[str, Any], dict[str, tuple[int, set[str]]]]:
     cut = len(raw) > MAX_BYTES
     text, encoding, enc_conf, enc_reason = _decode(raw[:MAX_BYTES], cut)
     if cut:  # the last line is whole only by luck
@@ -583,7 +699,7 @@ def _profile_file(name: str, raw: bytes) -> tuple[dict[str, Any], dict[str, tupl
     sniffed = _sniff_delimiter(text)
     if sniffed:
         d, share = sniffed
-        out = _profile_delimited(name, text, d, cut)
+        out = _profile_delimited(name, text, d, cut, loaded)
         fmt_conf = round(min(0.95, share), 4)
         fmt_reason = "One delimiter gives the same field count on most rows."
     else:
@@ -593,19 +709,24 @@ def _profile_file(name: str, raw: bytes) -> tuple[dict[str, Any], dict[str, tupl
             fmt_conf = 0.8
             fmt_reason = "No delimiter fits, most lines share one length, and the columns line up."
         else:
-            out = _profile_delimited(name, text, ",", cut)
+            out = _profile_delimited(name, text, ",", cut, loaded)
             fmt_conf = 0.3
             fmt_reason = "No delimiter fits and the lines do not align, so I read one text column. Check this file."
     if out is None:
         return {"name": name, "error": "The file holds no rows."}, {}
+    if "error" in out:
+        return {"name": name, "error": out["error"]}, {}
     cells, names, sources = out.pop("_cells"), out.pop("_names"), out.pop("_sources")
     columns, values = [], {}
+    better = _readable_names(names, sources)
     for i, (n, s) in enumerate(zip(names, sources)):
         col, vals = _profile_column(n, s, [r[i] for r in cells])
+        if better[i]:
+            col["readable"] = better[i]
         columns.append(col)
         values[n] = vals
     out["layout"]["encoding"] = encoding
-    return ({"name": name, "source": snake(name.rsplit(".", 1)[0], "source"), "format_confidence": fmt_conf, "format_reason": fmt_reason, "encoding_confidence": enc_conf,
+    return ({"name": name, "source": snake(fold(name.rsplit(".", 1)[0]), "source"), "format_confidence": fmt_conf, "format_reason": fmt_reason, "encoding_confidence": enc_conf,
              "encoding_reason": enc_reason, **out, "columns": columns,
              "candidate_keys": _candidate_keys(columns, out["rows"], out["truncated"])}, values)
 
@@ -679,9 +800,11 @@ def _join(lf: dict[str, Any], a: dict[str, Any], a_vals: tuple[int, set[str]],
 # ------------------------------------------------------------------ entry points
 
 
-def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]]) -> dict[str, Any]:
+def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]],
+                  loaded: bool = False) -> dict[str, Any]:
     """The pure core: names and bytes in, a profile out. No ids, paths or clocks,
-    so a golden can pin it. Bytes may be a callable, so skipped files are never read."""
+    so a golden can pin it. Bytes may be a callable, so skipped files are never read.
+    `loaded`: a workspace reads these files already, so one line of text is a row of data."""
     out: list[dict[str, Any]] = []
     values: dict[str, dict[str, tuple[int, set[str]]]] = {}
     skipped: list[str] = []
@@ -691,7 +814,7 @@ def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]]) -> d
             continue
         data = raw() if callable(raw) else raw
         try:
-            f, vals = _profile_file(name, data)
+            f, vals = _profile_file(name, data, loaded)
         except csv.Error:
             f, vals = {"name": name, "error": "A field is over the CSV parser limit, or quoting never closes."}, {}
         except UnicodeDecodeError:

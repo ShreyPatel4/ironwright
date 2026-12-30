@@ -287,7 +287,7 @@ def _carried(sql: str, names: set[str]) -> set[str]:
         if mentioned or re.search(r"select\s+(\w+\.)?\*", sql, re.IGNORECASE):
             out.add(n)
         if mentioned:
-            out |= {m.lower() for m in re.findall(rf"(?<![a-z0-9_]){re.escape(n)}(?![a-z0-9_])[^,\n]*\bas\s+([a-z_]\w*)", sql, re.IGNORECASE)}
+            out |= {m.lower() for m in re.findall(rf"(?<![a-z0-9_]){re.escape(n)}(?![a-z0-9_])[^,\n]*\bas\s+\"?([a-z_]\w*)", sql, re.IGNORECASE)}
     return out
 
 

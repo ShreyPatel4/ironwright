@@ -364,6 +364,43 @@ def test_map_edits_reach_the_real_lake(browser, stack):
     assert "status" not in [d[0] for d in con.execute("select * from silver_claims limit 0").description]
 
 
+def test_map_offers_the_type_most_values_have_and_picking_it_reaches_the_lake(browser, stack, tmp_path):
+    """#33. A column that is mostly dates used to say only that it stays text, and picking
+    date turned every format but one into null."""
+    f = tmp_path / "visits.csv"
+    f.write_text('Visit ID,Seen,Fée €\nV1,2026-01-03,"$1,200.50"\nV2,14.02.2026,$3.00\nV3,03/15/2026,$4.00\nV4,soon,ask\n')
+    page = new_page(browser, stack)
+    sign_up(page, stack)
+    upload(page, [f])
+    expect()(page.get_by_text("3 of 4 values parse as a date, under 3 formats").first).to_be_visible(timeout=SLOW)
+    to_map(page)
+    seen, fee = page.get_by_label("type visits.seen"), page.get_by_label("type visits.f_e")
+    expect()(page.get_by_label("rename visits.f_e")).to_have_value("fee")
+    expect()(seen).to_have_value("string")
+    expect()(page.get_by_text("3 of 4 values fit date. I kept the text. Pick it and the other 1 becomes null.")).to_be_visible()
+    seen.select_option("date")
+    fee.select_option("decimal(18,2)")
+    expect()(page.get_by_text("1 of 4 values does not fit and becomes null.")).to_have_count(2)
+    page.get_by_label("workspace name").fill("acme-visits")
+    page.get_by_role("button", name="Create the workspace").click()
+    expect()(page.get_by_role("heading", name="Run")).to_be_visible()
+    run_pipeline(page)
+    con = Lakehouse(wt.load_workspace(session_of(page)["org_id"], "acme-visits")).connect()
+    rows = con.execute("select visit_id, seen::varchar, fee::varchar from silver_visits order by visit_id").fetchall()
+    assert rows == [("V1", "2026-01-03", "1200.50"), ("V2", "2026-02-14", "3.00"), ("V3", "2026-03-15", "4.00"), ("V4", None, None)]
+
+
+def test_a_file_with_only_column_names_says_so_on_profile(browser, stack, tmp_path):
+    """QA-11. It was read as one row of data under field_1, field_2 and field_3."""
+    f = tmp_path / "empty.csv"
+    f.write_text("id,name,amount\n")
+    page = new_page(browser, stack)
+    sign_up(page, stack)
+    upload(page, [f])
+    expect()(page.get_by_text("The file has column names and no rows under them")).to_be_visible(timeout=SLOW)
+    expect()(page.get_by_text("field_1")).to_have_count(0)
+
+
 def test_map_shows_the_silver_draft_with_counts_and_an_untick_reaches_the_lake(browser, stack):
     page = new_page(browser, stack)
     sign_up(page, stack)

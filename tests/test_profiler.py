@@ -320,6 +320,186 @@ def test_a_date_column_under_95_percent_stays_a_string():
     assert column_of(*values, "unknown", "soon")["type"] == "string"
 
 
+# ------------------------------------------------- text that is mostly something else
+
+
+def test_a_column_that_is_mostly_dates_says_how_many_and_in_how_many_formats():
+    values = [f"2026-01-{i:02d}" for i in range(1, 11)] + [f"{i}.03.2026" for i in range(13, 19)] + ["unknown", "soon", "tbd", "?"]
+    c = column_of(*values)
+    assert c["type"] == "string"
+    assert c["near"] == {"type": "date", "kind": "date_formats", "formats": {"%Y-%m-%d": 10, "%d.%m.%Y": 6}, "fits": 16, "of": 20}
+    assert c["reason"].startswith("16 of 20 values parse as a date, under 2 formats. The other 4 do not, so I keep the text.")
+    assert "first" not in c["reason"]  # neither format can be read the other way around
+
+
+def test_one_repeated_word_does_not_hide_a_column_of_dates():
+    """By rows the word fills the first values I look at, and by distinct values it is one."""
+    values = [f"2026-01-{i:02d}" for i in range(1, 29)] + [f"2026-02-{i:02d}" for i in range(1, 29)] + ["tbd"] * 40
+    assert column_of(*values)["near"]["fits"] == 56
+
+
+def test_slash_dates_in_a_text_column_say_which_way_they_would_read():
+    c = column_of("01/02/2026", "03/04/2026", "05/06/2026", "later")
+    assert "month first" in c["reason"]
+
+
+def test_dates_and_times_in_one_column_are_offered_as_a_timestamp():
+    c = column_of("2026-01-03", "2026-01-04", "2026-01-05 10:00:00", "2026-01-06T11:00:00", "soon")
+    assert (c["type"], c["near"]["type"], c["near"]["fits"]) == ("string", "timestamp", 4)
+
+
+def test_days_and_times_that_all_parse_are_a_timestamp():
+    c = column_of("2026-01-03", "2026-01-04", "2026-01-05 10:00:00", "2026-01-06T11:00:00")
+    assert (c["type"], c["cleaning"]["unparsed"]) == ("timestamp", 0)
+    assert "near" not in c
+
+
+def test_numbers_too_long_to_count_are_not_offered_as_numbers():
+    assert "near" not in column_of("9" * 25, "8" * 25)
+
+
+def test_a_day_padded_with_a_space_is_not_counted():
+    """DuckDB does not read it, so counting it would be a promise the cast breaks."""
+    assert column_of("1/ 4/2026", "1/12/2026", "1/13/2026")["near"]["fits"] == 2
+
+
+@pytest.mark.parametrize("values,kind", [
+    (["Jan  3, 2026", "Jan 13, 2026", "Feb  4, 2026"], "date"), (["2026-01-03  10:00:00", "2026-01-04  11:00:00"], "timestamp")])
+def test_two_spaces_between_words_still_read_as_a_date(values, kind):
+    assert column_of(*values)["type"] == kind
+
+
+@pytest.mark.parametrize("first", ["Acme Ltd,,pending", "Acme,unknown,unknown", "Acme,up 5%,pending"])
+def test_a_first_row_of_data_above_mostly_typed_values_is_kept(first):
+    f = one("t.csv", f"{first}\nBeta,x,12.50\nGama,y,3.00\nDelta,z,4.10\nEps,w,waived\n".encode())
+    assert (f["layout"]["header"], f["rows"]) == (False, 5)
+
+
+def test_names_with_a_unit_above_mostly_typed_columns_are_a_header():
+    f = one("t.csv", "Visit,Fée €\na,$1.50\nb,$2.50\nc,ask\n".encode())
+    assert (f["layout"]["header"], f["rows"]) == (True, 3)
+
+
+def test_no_end_dates_count_as_dates():
+    """9999-12-31 is how many systems say a contract has no end."""
+    c = column_of("2026-01-03", "2026-01-04", "9999-12-31", "?")
+    assert c["near"]["fits"] == 3
+
+
+def test_a_long_note_column_with_a_repeated_word_is_not_parsed_in_full():
+    from ironwright.ingest import profiler as p
+    counts = p.Counter({"tbd": 5000, "2026-01-03": 1, "2026-01-04": 1, **{f"note {i}": 1 for i in range(20_000)}})
+    with mock.patch.object(p, "_parse", wraps=p._parse) as parse:
+        p._infer(counts, "x")
+    assert parse.call_count < 10_000
+
+
+def test_a_column_that_is_mostly_money_says_so():
+    c = column_of("$1,200.50", "$3.10", "88", "ask ann")
+    assert c["type"] == "string"
+    assert c["near"] == {"type": "decimal(18,2)", "kind": "currency", "fits": 3, "of": 4}
+    assert "3 of 4 values read as money" in c["reason"]
+    assert "that one reads as null" in c["reason"]
+
+
+@pytest.mark.parametrize("values,near", [
+    (["1", "2", "3", "none"], "int"),
+    (["1.5", "2.25", "3", "none"], "decimal(18,2)"),
+    (["9" * 19, "1", "2", "none"], "decimal(19,0)"),
+])
+def test_plain_numbers_with_a_word_among_them(values, near):
+    c = column_of(*values)
+    assert (c["type"], c["near"]["type"], c["near"]["kind"]) == ("string", near, "number")
+
+
+@pytest.mark.parametrize("values,name", [
+    (["1", "none"], "x"),                       # half is not most
+    (["ann", "bob", "1"], "x"),
+    (["001", "002", "003", "none"], "x"),       # leading zeros mean something
+    (["1,234", "5,678", "9,101", "none"], "x"),  # a decimal comma or a group, nobody knows
+    (["1", "2", "3", "A4"], "policy_no"),       # an id that is often digits is still an id
+])
+def test_what_is_not_mostly_one_type_is_just_text(values, name):
+    c = column_of(*values, name=name)
+    assert c["type"] == "string"
+    assert "near" not in c
+
+
+def test_no_cell_value_lands_in_the_reason_for_text():
+    c = column_of("2026-01-03", "2026-01-04", "secret-cell")
+    assert "secret-cell" not in json.dumps({k: c[k] for k in ("near", "reason")})
+
+
+def test_the_proposal_carries_the_other_type_and_its_price():
+    p = propose_mod.propose(profile_files([("t.csv", b"id,when\n1,2026-01-03\n2,2026-01-04\n3,soon\n")]), "u" * 32)
+    assert p["workspace"]["sources"][0]["columns"][1] == {"name": "when", "type": "string"}
+    d = next(d for d in p["decisions"] if d["path"] == "sources[0].columns[1].type")
+    assert d["could_be"] == {"type": "date", "fits": 2, "of": 3}
+
+
+# ------------------------------------------------- names, and files with nothing under them
+
+
+@pytest.mark.parametrize("header,bronze,readable", [
+    ("Ünït Prïce €", "n_t_pr_ce", "unit_price"), ("Straße", "stra_e", "strasse"), ("Ærø", "r", "aero"),
+    ("Łódź", "d", "lodz"), ("Pris™", "pris", None), ("Ｉｄ", "col_1", "id"), ("名前", "col_1", None), ("Plain Name", "plain_name", None),
+])
+def test_an_accented_header_gets_a_readable_name_to_propose(header, bronze, readable):
+    """Bronze keeps the name it always had. The better one is an offer for silver."""
+    f = one("t.csv", f"{header},n\nx,1\ny,2\n".encode())
+    assert f["columns"][0]["name"] == bronze
+    assert f["columns"][0].get("readable") == readable
+
+
+def test_a_readable_name_that_another_column_has_is_not_proposed():
+    f = one("t.csv", "Größe,Grosse,Preis,Ø Preis\na,b,1,2\nc,d,3,4\n".encode())
+    assert [(c["name"], c.get("readable")) for c in f["columns"]] == [
+        ("gr_e", None), ("grosse", None), ("preis", None), ("preis_2", "o_preis")]
+
+
+def test_a_text_file_with_accented_names_still_has_a_header():
+    f = one("t.csv", "Straße,Größe\nHauptweg,klein\nRingweg,groß\n".encode())
+    assert f["layout"]["header"] is True
+    assert f["rows"] == 2
+
+
+@pytest.mark.parametrize("raw", ["田中,東京\n佐藤,大阪\n", "Rabatt,up 5%\nSkonto,down 3%\n"])
+def test_a_headerless_text_file_keeps_its_first_row(raw):
+    assert one("t.csv", raw.encode())["rows"] == 2
+
+
+def test_a_file_name_keeps_its_letters_too():
+    assert one("Größe.csv", b"id\n1\n2\n")["source"] == "grosse"
+
+
+@pytest.mark.parametrize("raw", [
+    b"id,name,amount\n", b"id,name,amount", b"id,name,amount\n\n\n", b"id;name\n", "Straße,Größe\n".encode(),
+    b"id,name,amount\nTOTAL,,0\n", b"id,name\n*** END OF EXTRACT ***\n",
+    b"id,name,amount,\n",
+])
+def test_a_file_with_only_column_names_says_so(raw):
+    f = one("t.csv", raw)
+    assert set(f) == {"name", "error"}
+    assert "column names and no rows" in f["error"]
+
+
+def test_a_header_over_lines_of_another_width_points_at_the_delimiter():
+    assert "same number of fields" in one("t.csv", b"id,name\n1,Ann,x\n")["error"]
+
+
+def test_a_store_called_total_is_not_a_trailer_that_empties_the_file():
+    assert "error" not in one("t.csv", b"name,city\nTotal Wine,Rome\n")
+
+
+def test_a_workspace_that_reads_one_line_of_text_as_data_can_still_be_profiled():
+    assert profile_files([("t.csv", b"Ann,Smith\n")], loaded=True)["files"][0]["rows"] == 1
+
+
+def test_one_line_that_cannot_be_names_is_still_data():
+    f = one("t.csv", b"1,Ann\n")
+    assert (f["rows"], f["layout"]["header"]) == (1, False)
+
+
 def test_a_cleaned_measure_is_never_a_candidate_key():
     f = one("t.csv", b"id,amount\nA,\"$1.50\"\nB,\"$2.50\"\n")
     assert [k["column"] for k in f["candidate_keys"]] == ["id"]
