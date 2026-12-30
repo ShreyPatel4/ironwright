@@ -251,6 +251,11 @@ def main(argv: list[str] | None = None) -> None:
                 sys.exit("no traces yet, run the pipeline first")
             print(f"TRACE {target.stem}")
             print(render_tree(load_trace(target)))
+            # A person's answer starts a new trace that links back to the one that waited for it.
+            for f in files:
+                spans = load_trace(f)
+                if any(link["trace_id"] == target.stem for s in spans for link in s["links"]):
+                    print(f"\nTHEN, TRACE {f.stem}\n{render_tree(spans)}")
         elif args.command == "serve":
             from .api import create_app
             _serve(create_app(name), args)

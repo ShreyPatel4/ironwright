@@ -76,7 +76,21 @@ def test_the_record_still_says_what_happened(ont):
     assert ont.store.get_asof("StoreTask", task, removed) is None
 
 
+def test_the_same_request_again_hears_of_the_refusal_and_files_nothing(ont):
+    res, _ = _store_task(ont, REFUSING_STORE, 5)
+    params = json.loads(ont.store.con.execute("select params from audit_log where action_run = ? order by seq limit 1",
+                                              [res["action_run"]]).fetchone()[0])
+    again = ont.act("flag_compliance_gap", params, actor=MANAGER)
+    assert again["replayed"] and again["status"] == "compensated" and again["created"] is None
+    assert "store_ops refused" in again["reason"]
+    assert ont.deliver_outbox() == {"delivered": 0, "failed_compensated": 0}
+    fresh = ont.act("flag_compliance_gap", params, actor=MANAGER, idempotency_key="second try")
+    assert fresh["status"] == "applied_pending_sync" and not fresh.get("replayed")
+    ont.deliver_outbox()
+
+
 def test_a_delivered_write_keeps_the_object(ont):
+    ont.pack.spec["writeback"]["transient_failure_rate"] = 0  # or three timeouts in a row refuse it, now and then
     res, counts = _store_task(ont, "0107", 2)
     assert counts == {"delivered": 1, "failed_compensated": 0}
     assert ont.store.get("StoreTask", res["created"]["id"])["status"] == "OPEN"

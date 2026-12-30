@@ -117,8 +117,12 @@ def case_lines(run: dict[str, Any]) -> list[str]:
     end = run.get("outcome") or {}
     if end.get("status") in ("applied", "applied_pending_sync"):
         made = f", which made {end['created']['type']} {end['created']['id']}" if end.get("created") else ""
-        queued = ". The write to the old system was queued" if end["status"] == "applied_pending_sync" else ""
-        out.append(_row("done", f"\"{_words(end['action'])}\"{made}{queued}"))
+        told = {"delivered": ". The old system, a stand-in here, took the write",
+                "pending": ". The write to the old system waits in the queue"}.get(end.get("writeback"), "")
+        if end.get("writeback") == "failed":
+            out.append(_row("undone", f"\"{_words(end['action'])}\"{made}. The old system refused the write, so it was taken back"))
+        else:
+            out.append(_row("done", f"\"{_words(end['action'])}\"{made}{told}"))
     return out
 
 
@@ -127,7 +131,7 @@ def closing(pack: Pack) -> list[str]:
     other = "retail" if pack.name != "retail" else "banking_aml"
     steps = [("ironwright list", "all the companies"), (f"ironwright demo --pack {other}", "another one")]
     if run:
-        steps.insert(0, (f"ironwright trace --pack {pack.name} --id {run['trace_id']}", "every step of this case"))
+        steps.insert(0, (f"ironwright trace --pack {pack.name} --id {run['trace_id']}", "this case, step by step"))
     wide = max(len(command) for command, _ in steps)
     return ["", *(case_lines(run) if run else ["No cases came up in this run."]), "", "Next",
             *(f"  {command:<{wide}}  {what}" for command, what in steps), "",

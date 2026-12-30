@@ -4,7 +4,7 @@ I built Ironwright to show one thing end to end: how you take a company that run
 (mainframe files, aging databases, CSV drops) and get it to a point where AI agents can make real
 business decisions on top of it, safely.
 
-![A recorded run of ironwright demo. A made-up bank's old files are loaded, compared with the old reports and joined. The agent wants to close an alert, policy refuses, it recommends closing instead, a simulated person approves, and the write to the old system is queued.](media/demo.svg)
+![A recorded run of ironwright demo. A made-up bank's old files are loaded, compared with the old reports and joined. The agent wants to close an alert, policy refuses, it recommends closing instead, a simulated person approves, and the old system takes the write.](media/demo.svg)
 
 That is a real run at its real speed, on a 4 core Linux machine. `python scripts/record_demo.py` records it again.
 
@@ -18,7 +18,8 @@ uvx --from git+https://github.com/ShreyPatel4/ironwright ironwright demo
 
 In a clean container with 4 cores and nothing but uv and git, that took 33 seconds, downloads included. It writes
 one folder, `data/`, where you run it, and about 700 MB of packages in uv's cache (`uv cache clean` empties it).
-To keep the command, use `uv tool install git+https://github.com/ShreyPatel4/ironwright`.
+`uvx` does not keep the command. For the ones the demo suggests next, install it first:
+`uv tool install git+https://github.com/ShreyPatel4/ironwright`.
 
 Nothing to install at all: [click through a recorded run](https://www.coconutlabs.org/projects/ironwright/demo)
 in your browser.

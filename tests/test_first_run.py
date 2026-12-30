@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 from pathlib import Path
 
@@ -13,6 +14,11 @@ from ironwright.story import case_lines, pick_case
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text()
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.delenv("IRONWRIGHT_LLM", raising=False)
 
 
 def _demo(capsys, *args: str) -> str:
@@ -47,7 +53,9 @@ def test_the_demo_shows_a_refusal_and_a_person_and_the_next_command_works(tmp_pa
         assert word in said, word
     trace = re.search(r"ironwright (trace --pack \w+ --id \w+)", said).group(1).split()
     main(trace)
-    assert f"TRACE {trace[-1]}" in capsys.readouterr().out
+    steps = capsys.readouterr().out
+    assert f"TRACE {trace[-1]}" in steps
+    assert "THEN, TRACE" in steps and "outbox.enqueue" in steps, "the approval and the write are in a second trace"
     assert [p.name for p in tmp_path.iterdir()] == ["data"], "the README says it writes one folder"
 
 
@@ -87,6 +95,22 @@ def test_a_rejected_case_never_reads_as_done():
         proposal={"attempts": [{"action": "cancel_order", "status": "needs_approval", "reason": ""}]},
         review={"approved": False, "by": "user:boss"}, outcome={"status": "rejected_by_reviewer", "action": "cancel_order"})))
     assert "rejected  by user:boss" in lines and "done" not in lines
+
+
+def test_a_refused_write_never_reads_as_done():
+    lines = "\n".join(case_lines(_run(outcome={"status": "applied_pending_sync", "action": "flag_gap", "writeback": "failed",
+                                               "created": {"type": "Task", "id": "T-1"}})))
+    assert "undone" in lines and "taken back" in lines and "  done" not in lines
+
+
+def test_a_run_notes_what_the_old_system_said(tmp_path, monkeypatch, capsys):
+    """Retail refuses the shelf check of store 0108, in every run."""
+    monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path))
+    _demo(capsys, "--pack", "retail")
+    report = json.loads((load_pack("retail").paths.reports / "agents.json").read_text())["sku_triage"]
+    said = [r["outcome"]["writeback"] for r in report["runs"]]
+    assert said.count("failed") == report["outbox"]["failed_compensated"] >= 1
+    assert said.count("delivered") == report["outbox"]["delivered"]
 
 
 def test_a_case_with_no_proposal_still_reads():

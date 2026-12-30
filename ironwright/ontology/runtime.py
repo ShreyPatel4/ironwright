@@ -366,6 +366,7 @@ class Ontology:
                     created = [o for o in objs if o["id"] not in before]
                     for o in created:
                         self.store.remove(o["type"], o["id"], "compensation", run)
+                    self._answer_replays_with_the_refusal(run, system)
                     sp.event("compensated", objects=len(before), removed=len(created))
                     sp.status = "error"
                     self.store.audit(actor="outbox.worker", action=f"compensate:{system}", status="compensated",
@@ -374,3 +375,19 @@ class Ontology:
                     counts["failed_compensated"] += 1
         db.close()
         return counts
+
+    def _answer_replays_with_the_refusal(self, run: str, system: str) -> None:
+        """The same request sent again gets the first answer back, and that one said "applied" and
+        named an object that is gone. It stays a replay, so nothing is filed twice on its own: who
+        wants another try sends a new idempotency key."""
+        row = self.store.con.execute("select key, result from idempotency where action_run = ?", [run]).fetchone()
+        if row:
+            result = {**json.loads(row[1]), "status": "compensated", "created": None,
+                      "reason": f"{system} refused the write, so I took the change back. "
+                                "Send a new idempotency key to try again"}
+            self.store.con.execute("update idempotency set result = ? where key = ?", [json.dumps(result), row[0]])
+
+    def writeback_of(self, action_run: str | None) -> str | None:
+        """pending, delivered or failed. None when the action wrote nothing to an old system."""
+        row = self.store.con.execute("select status from outbox where action_run = ?", [action_run]).fetchone()
+        return row[0] if row else None

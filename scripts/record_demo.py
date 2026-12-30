@@ -22,7 +22,7 @@ OUT = ROOT / "media" / "demo.svg"
 COMMAND = "ironwright demo"
 CHAR, LINE, PAD = 8.43, 20, 24  # px, for a 14px monospace font
 # The words story.py starts a row with. Color marks a state and nothing else.
-STATES = {"refused": "fail", "asked": "warn", "approved": "pass", "checked": "pass"}
+STATES = {"refused": "fail", "asked": "warn", "approved": "pass", "checked": "pass", "undone": "fail"}
 STYLE = """
 text{font:14px "Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#1C2127;white-space:pre}
 .bg{fill:#FFFFFF;stroke:#DCE0E5}.label{fill:#5F6B7C}.cmd{fill:#2D72D2}

@@ -175,7 +175,7 @@
         ${r.review ? `<span class="arrow">then</span> human review ${r.review.approved ? `<span class="chip pass">approved</span>` : `<span class="chip fail">rejected</span>`} <span class="mono">${esc(r.review.by)}</span>` : ""}
         <span class="arrow">result</span> ${statusChip(r.outcome?.status)}</div>
       ${att.filter((a) => a.status === "denied").map((a) => `<p class="meta">policy: ${esc(a.reason)}</p>`).join("")}
-      ${r.outcome?.created ? `<p class="meta">created ${esc(r.outcome.created.type)} ${esc(r.outcome.created.id)}</p>` : ""}
+      ${r.outcome?.created ? `<p class="meta">created ${esc(r.outcome.created.type)} ${esc(r.outcome.created.id)}${r.outcome.writeback === "failed" ? ", then took it back: the old system refused the write" : ""}</p>` : ""}
       <h3>Trace ${r.trace_id ? `<span class="mono" style="font-weight:400">${esc(r.trace_id)}</span>` : ""}</h3>
       ${traceRows(d.traces[r.trace_id])}
       ${r.resume_trace_id ? `<h3>Resume after human review <span class="mono" style="font-weight:400">${esc(r.resume_trace_id)}</span> <span class="chip info">span link → ${esc(r.trace_id)}</span></h3>${traceRows(d.traces[r.resume_trace_id])}` : ""}
