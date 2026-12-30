@@ -60,6 +60,7 @@ There is no account to seed. The wizard then takes you through upload, profile, 
 to a grounded answer in Ask.
 
 No export at hand? Upload the two small files in `tests/fixtures/ingest/join/`, `customers.csv` and `orders.csv`.
+To read the five companies in the console too, run `uv run ironwright run --pack all` once in the same folder.
 
 When the next export arrives, open Sources. Upload a new version and I show you what changed. A change
 that would break the run stops it, and Ask keeps serving the last good data until you update the spec

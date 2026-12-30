@@ -209,6 +209,20 @@ def test_a_demo_offers_no_write_it_would_refuse(browser, hosted, name, button):
     expect()(page.get_by_role("button", name=button, exact=True)).to_have_count(0)
 
 
+def test_a_demo_nobody_has_made_says_how_to_make_it(browser, hosted):
+    """On a fresh clone, "Explore a demo instead" opened a page with no data and no way on.
+    Here only DEMO has run."""
+    page = open_console(browser, hosted, signup(hosted, "alpha"))
+    open_workspace(page, load_pack("supply_chain").title)
+    view(page, "Pipeline")
+    expect()(page.get_by_text("ironwright run --pack all")).to_be_visible()
+    view(page, "Workspaces")
+    open_workspace(page, load_pack(DEMO).title)
+    view(page, "Pipeline")
+    expect()(page.get_by_text("This demo is read only")).to_be_visible()
+    expect()(page.get_by_text("ironwright run --pack all")).to_have_count(0)
+
+
 def test_the_operator_of_the_dev_org_still_gets_run(browser, hosted):
     """auth-set seeds this account into the dev org, which owns the packs on its own server."""
     service.seed_operator("operator@example.com", PASSWORD, time.time())

@@ -99,6 +99,8 @@ function PackPipeline({ ws, refresh }) {
 
   // POST /runs is for a pack this caller may write to. A tenant workspace runs as a job.
   const canRun = ws.kind === "pack" && !ws.read_only;
+  // A demo nobody has made yet has no data in any view, and its reader cannot run it from here.
+  const unmade = ws.kind === "pack" && ws.read_only && ws.verification?.ground_truth === false;
   const done = Object.fromEntries((report?.stages ?? []).map((s) => [s.stage, s]));
 
   return (
@@ -134,7 +136,10 @@ function PackPipeline({ ws, refresh }) {
           );
         })}
       </div>
-      {!report && <p className="note">Nothing has run in this view yet. The verification badge
+      {unmade && <p className="note">This company has not been made on this server yet, so every view of
+        it is empty. Whoever runs the server can make all five: run <code>ironwright run --pack all</code> in
+        the folder the server was started in, then reload this page.</p>}
+      {!report && !unmade && <p className="note">Nothing has run in this view yet. The verification badge
         above is derived from what is actually on disk.</p>}
     </>
   );
