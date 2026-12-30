@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Badge, Err } from "../components.jsx";
+import { Badge, Err, ReadOnlyNote } from "../components.jsx";
 
 export default function Ask({ ws }) {
   const [q, setQ] = useState("");
@@ -54,22 +54,24 @@ export default function Ask({ ws }) {
       <p className="sub">Questions route only to this workspace's governed functions; nothing is
         guessed. An answer carries the exact calls it is made of and can be replayed; a question
         outside the ontology is refused, with the reason, and the refusal rate is published below.</p>
-      {ws.read_only && (
+      {ws.viewer && <ReadOnlyNote ws={ws} />}
+      {ws.read_only && !ws.viewer && (
         <p className="note">This is a shared demo. Your questions stay in your org's log, nobody
           else's, and each one counts toward your org's Ask limit.</p>
       )}
       <div className="row">
-        <input aria-label="your question" onChange={(e) => setQ(e.target.value)}
+        <input aria-label="your question" disabled={!!ws.viewer} onChange={(e) => setQ(e.target.value)}
                onKeyDown={(e) => e.key === "Enter" && q.trim() && run()}
                placeholder={examples[0]?.question ?? "name a record by the id in your file, like customer 1001"}
                style={{ flex: 1, minWidth: 280 }} type="text" value={q} />
-        <button className="btn" disabled={busy || !q.trim()} onClick={run}>{busy ? "Asking…" : "Ask"}</button>
+        <button className="btn" disabled={!!ws.viewer || busy || !q.trim()} onClick={run}>{busy ? "Asking…" : "Ask"}</button>
       </div>
       {examples.length > 0 && (
         <div className="row">
-          <span className="note">try one, built from real records your identity may read:</span>
+          <span className="note">{ws.viewer ? "what a member can ask, built from real records:"
+            : "try one, built from real records your identity may read:"}</span>
           {examples.map((ex) => (
-            <button className="btn ghost" key={ex.function} onClick={() => runText(ex.question)}
+            <button className="btn ghost" disabled={!!ws.viewer} key={ex.function} onClick={() => runText(ex.question)}
                     style={{ fontSize: 12 }} title={ex.question}>
               {ex.question.length > 56 ? `${ex.question.slice(0, 55)}…` : ex.question}
             </button>

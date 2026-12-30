@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Err } from "../components.jsx";
+import { Err, ReadOnlyNote } from "../components.jsx";
 
 /* What the approver sees before deciding: each property the action would change. */
 function Change({ preview }) {
@@ -62,7 +62,7 @@ export default function Approvals({ ws }) {
         until a human decides. Approving re-runs the action through the full policy path with
         your identity on the audit row; denying is itself an audit row.</p>
       <div className="row">
-        {tenant ? <span className="note">You decide as yourself. An owner or admin decides, and never
+        {!ws.read_only && (tenant ? <span className="note">You decide as yourself. An owner or admin decides, and never
           on a request they made.</span> : (
           <>
             <label className="note" htmlFor="approver">decide as</label>
@@ -70,10 +70,11 @@ export default function Approvals({ ws }) {
                    placeholder="the approving role, e.g. role:…" style={{ minWidth: 220 }}
                    type="text" value={approver} />
           </>
-        )}
+        ))}
         <button className="btn ghost" onClick={load}>Refresh</button>
-        {noIdentity && <span className="note">name the deciding role to enable the buttons</span>}
+        {noIdentity && !ws.read_only && <span className="note">name the deciding role to enable the buttons</span>}
       </div>
+      <ReadOnlyNote ws={ws} />
       <Err e={err} />
       {last && <p aria-live="polite" className="note">last decision: {last.seq} → <b>{last.status}</b></p>}
       {pending.length === 0 ? <p className="note">Inbox empty. Nothing is waiting on a human.</p> : (
@@ -107,11 +108,11 @@ export default function Approvals({ ws }) {
       <p className="note">A denial raised to the owning role. A grant becomes a narrow policy
         rule for that principal, that action, that object, consulted by every serving decision
         until it dies at the start of the expiry date, UTC. A hand-written forbid still wins.</p>
-      <div className="row">
+      {!ws.read_only && <div className="row">
         <label className="note" htmlFor="esc-exp">grant expires (ISO date)</label>
         <input id="esc-exp" onChange={(e) => setExpires(e.target.value)}
                placeholder="2026-11-01" style={{ width: 130 }} type="text" value={expires} />
-      </div>
+      </div>}
       {escs.length === 0 ? <p className="note">No pending escalations. A denied action's page
         under SEMANTIC, Ontology offers "escalate" beside the denied chip.</p> : (
         <div className="scroll"><table>

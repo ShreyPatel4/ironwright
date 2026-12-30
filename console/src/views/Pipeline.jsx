@@ -72,8 +72,11 @@ function TenantPipeline({ ws, refresh }) {
       <h2>Pipeline</h2>
       <p className="sub">Your files through landing with write-audit-publish, reconciliation, the
         ontology build and the checks. It runs as one job, with no generated data and no agents.</p>
+      <ReadOnlyNote ws={ws} />
       <div className="row">
-        <button className="btn" disabled={busy} onClick={run}>{busy ? "Running…" : "Run the pipeline"}</button>
+        {!ws.read_only && (
+          <button className="btn" disabled={busy} onClick={run}>{busy ? "Running…" : "Run the pipeline"}</button>
+        )}
         <Badge v={ws.verification} />
       </div>
       <Err e={err} />

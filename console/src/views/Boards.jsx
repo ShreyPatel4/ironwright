@@ -162,10 +162,10 @@ export default function Boards({ ws }) {
               <div key={t.id} style={{ background: "var(--bg-1)", border: "1px solid var(--rule)",
                                        borderRadius: "var(--rad)", padding: "12px 14px" }}>
                 <div className="row" style={{ margin: 0 }}>
-                  <input aria-label="tile title" className="mono"
+                  <input aria-label="tile title" className="mono" readOnly={!!ws.read_only}
                          onChange={(e) => updateTile(i, { title: e.target.value })}
                          style={{ border: 0, flex: 1, padding: 0 }} type="text" value={t.title} />
-                  <select aria-label="tile viz" onChange={(e) => updateTile(i, { viz: e.target.value })}
+                  <select aria-label="tile viz" disabled={!!ws.read_only} onChange={(e) => updateTile(i, { viz: e.target.value })}
                           value={t.viz}>
                     {["number", "bar", "line", "table"].map((v) => <option key={v}>{v}</option>)}
                   </select>
@@ -174,8 +174,8 @@ export default function Boards({ ws }) {
                 <details>
                   <summary className="note" style={{ cursor: "pointer" }}>sql</summary>
                   <textarea aria-label={`SQL for ${t.title}`}
-                            defaultValue={t.sql}
-                            onBlur={(e) => e.target.value !== t.sql && updateTile(i, { sql: e.target.value })}
+                            defaultValue={t.sql} readOnly={!!ws.read_only}
+                            onBlur={(e) => !ws.read_only && e.target.value !== t.sql && updateTile(i, { sql: e.target.value })}
                             spellCheck={false} style={{ minHeight: 64 }} />
                 </details>
               </div>

@@ -209,6 +209,104 @@ def test_a_demo_offers_no_write_it_would_refuse(browser, hosted, name, button):
     expect()(page.get_by_role("button", name=button, exact=True)).to_have_count(0)
 
 
+def viewer_of(base: str, owner: dict) -> dict:
+    made = httpx.post(f"{base}/orgs/{owner['org_slug']}/invites", headers={"Authorization": f"Bearer {owner['token']}"},
+                      json={"email": "viewer@example.com", "role": "viewer"}, timeout=30)
+    assert made.status_code in (200, 201), made.text
+    r = httpx.post(f"{base}/auth/accept-invite", json={"token": made.json()["token"], "password": PASSWORD}, timeout=30)
+    assert r.status_code in (200, 201), r.text
+    return r.json()
+
+
+def refused(page) -> list[str]:
+    """What the page asked for and the server's role check turned down."""
+    out: list[str] = []
+    page.on("response", lambda r: out.append(f"{r.request.method} {r.url}") if r.status == 403 else None)
+    return out
+
+
+def test_a_viewer_reads_every_view_of_a_customer_workspace_and_is_offered_no_write(browser, hosted):
+    """#31 and QA-09. The server refused these all along, and the screen offered them."""
+    owner = signup(hosted, "alpha")
+    title = own_workspace(hosted, owner)
+    head = {"Authorization": f"Bearer {owner['token']}"}
+    tiles = [{"title": "Customers", "sql": "select count(*) as n from bronze_customers", "viz": "number"}]
+    assert httpx.put(f"{hosted}/workspaces/acme/boards/weekly", headers=head, timeout=30,
+                     json={"title": "weekly", "tiles": tiles}).status_code == 200
+    page = open_console(browser, hosted, viewer_of(hosted, owner))
+    said_no = refused(page)
+    page.goto(f"{hosted}/console/#workspaces")
+    expect()(page.locator(".card", has_text=title).first).to_be_visible()
+    expect()(page.get_by_role("button", name="New organization")).to_have_count(0)
+    open_workspace(page, title)
+
+    view(page, "Pipeline")
+    expect()(page.get_by_text("last run succeeded")).to_be_visible()
+    expect()(page.get_by_text("You are a viewer here")).to_be_visible()
+    expect()(page.get_by_text("An admin of your org can change your role")).to_be_visible()
+    expect()(page.get_by_role("button", name="Run the pipeline")).to_have_count(0)
+
+    view(page, "Ask")
+    expect()(page.get_by_text("Asking and running need the member role")).to_be_visible()
+    expect()(page.get_by_label("your question")).to_be_disabled()
+    expect()(page.locator("main").get_by_role("button", name="Ask", exact=True)).to_be_disabled()
+    example = page.get_by_text("what a member can ask").locator("..").get_by_role("button").first
+    expect()(example).to_be_disabled()
+
+    view(page, "Boards")
+    expect()(page.get_by_text("You are a viewer here")).to_be_visible()
+    expect()(page.get_by_role("button", name="Create with starter tiles")).to_have_count(0)
+    page.locator(".card", has_text="weekly").click()
+    expect()(page.get_by_label("tile title")).to_have_js_property("readOnly", True)
+    expect()(page.get_by_label("tile viz")).to_be_disabled()
+    for button in ("Run all tiles", "Add tile", "Delete board"):
+        expect()(page.get_by_role("button", name=button)).to_have_count(0)
+
+    view(page, "Gold")
+    expect()(page.get_by_label("gold contract")).to_have_js_property("readOnly", True)
+    for button in ("Save contract", "Draft a contract"):
+        expect()(page.get_by_role("button", name=button)).to_have_count(0)
+
+    view(page, "Approvals")
+    expect()(page.get_by_text("You are a viewer here")).to_be_visible()
+    expect()(page.get_by_text("You decide as yourself")).to_have_count(0)
+    assert said_no == []
+
+
+def test_a_member_still_gets_every_one_of_those(browser, hosted):
+    owner = signup(hosted, "alpha")
+    title = own_workspace(hosted, owner)
+    page = open_console(browser, hosted, owner)
+    expect()(page.get_by_role("button", name="New organization")).to_be_visible()
+    open_workspace(page, title)
+    view(page, "Pipeline")
+    expect()(page.get_by_role("button", name="Run the pipeline")).to_be_visible()
+    view(page, "Boards")
+    expect()(page.get_by_role("button", name="Create with starter tiles")).to_be_visible()
+    view(page, "Gold")
+    expect()(page.get_by_role("button", name="Save contract")).to_be_visible()
+    expect()(page.get_by_text("You are a viewer here")).to_have_count(0)
+
+
+def test_a_viewer_on_a_demo_is_not_told_to_ask_it(browser, hosted):
+    """The demo note says "read it and Ask it", and a viewer may not ask."""
+    page = open_console(browser, hosted, viewer_of(hosted, signup(hosted, "alpha")))
+    said_no = refused(page)
+    page.goto(f"{hosted}/console/#workspaces")
+    open_workspace(page, load_pack(DEMO).title)
+    view(page, "Pipeline")
+    expect()(page.get_by_text("You are a viewer here")).to_be_visible()
+    expect()(page.get_by_text("This demo is read only")).to_have_count(0)
+    expect()(page.get_by_text("Asking and running")).to_have_count(0)  # nobody runs a shared demo
+    view(page, "Approvals")
+    expect()(page.get_by_text("You are a viewer here")).to_be_visible()
+    expect()(page.get_by_text("name the deciding role")).to_have_count(0)
+    view(page, "Ask")
+    expect()(page.get_by_label("your question")).to_be_disabled()
+    expect()(page.get_by_text("counts toward your org's Ask limit")).to_have_count(0)
+    assert said_no == []
+
+
 def test_a_demo_nobody_has_made_says_how_to_make_it(browser, hosted):
     """On a fresh clone, "Explore a demo instead" opened a page with no data and no way on.
     Here only DEMO has run."""
