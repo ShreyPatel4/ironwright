@@ -6,7 +6,7 @@ business decisions on top of it, safely.
 
 ![A recorded run of ironwright demo. A made-up bank's old files are loaded, compared with the old reports and joined. The agent wants to close an alert, policy refuses, it recommends closing instead, a simulated person approves, and the old system takes the write.](media/demo.svg)
 
-That is a real run at its real speed, on a 4 core Linux machine. `python scripts/record_demo.py` records it again.
+That is a real run at its real speed, on a 4 core Linux machine. `python scripts/record_first_run.py` records it again.
 
 ## Try it
 

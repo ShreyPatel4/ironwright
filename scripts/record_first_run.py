@@ -1,6 +1,6 @@
 """Record `ironwright demo` into media/demo.svg, the picture at the top of the README.
 
-    python scripts/record_demo.py
+    python scripts/record_first_run.py
 
 It runs the real command in an empty folder, notes when each line was printed, and draws the lines
 at those times. Nothing is typed in, sped up or cut. Two things are changed: the name of the empty

@@ -35,7 +35,7 @@ def _steady(text: str) -> list[str]:
 
 
 def test_the_recording_in_the_readme_is_what_the_command_prints(tmp_path, monkeypatch, capsys):
-    """If this fails, the output changed: run python scripts/record_demo.py and look at the picture."""
+    """If this fails, the output changed: run python scripts/record_first_run.py and look at the picture."""
     monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path))
     said = _demo(capsys)
     rows = re.findall(r"<text[^>]*>(.*?)</text>", (ROOT / "media" / "demo.svg").read_text())
