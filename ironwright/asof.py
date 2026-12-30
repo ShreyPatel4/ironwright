@@ -73,7 +73,7 @@ def object_asof(name: str, type_: str, id_: str, ts: str, c: CtxDep,
     with _ontology(workspace_pack(name, c)) as ont:
         obj = ont.store.get_asof(type_, id_, at)
         if obj is None:
-            raise HTTPException(404, f"no {type_} {id_} as of {ts}; it did not exist yet or never did")
+            raise HTTPException(404, f"no {type_} {id_} as of {ts}; it did not exist then")
         version = obj.get("_version")
         version_ts = obj.pop("_asof_ts", None)
         return {"as_of": at, "version": version, "version_ts": version_ts,

@@ -101,7 +101,8 @@ class OntologyStore:
         """The object's state at time ts, resolved from object_history.
 
         The answering version is the latest history row written at or before
-        ts. None when the object did not exist yet (or never did). When that
+        ts. None when the object did not exist yet, never did, or had been
+        removed by then. When that
         version is still the latest one, the current objects row answers, so
         the read also carries _title. Historical snapshots carry the stored
         props only: object_history has no title column. Every result sets
@@ -120,6 +121,8 @@ class OntologyStore:
             if cur is not None:
                 return {**cur, "_asof_ts": changed_ts}
         props = json.loads(props_json)
+        if props is None:  # what remove() writes
+            return None
         props.update({"_id": id_, "_type": type_, "_version": version, "_asof_ts": changed_ts})
         return props
 
@@ -137,6 +140,18 @@ class OntologyStore:
         self.con.execute("insert into object_history values (?, ?, ?, ?, ?, ?, ?)",
                          [type_, id_, version, _j(clean), changed_by, action_run, time.time()])
         return version
+
+    def remove(self, type_: str, id_: str, changed_by: str, action_run: str | None = None) -> None:
+        """Take an object and its links away. The history keeps every version and gets one more
+        with no props, so a read as of an earlier time still answers and a later one does not."""
+        cur = self.con.execute("select version from objects where type = ? and id = ?", [type_, id_]).fetchone()
+        if not cur:
+            return
+        self.con.execute("insert into object_history values (?, ?, ?, 'null', ?, ?, ?)",
+                         [type_, id_, cur[0] + 1, changed_by, action_run, time.time()])
+        self.con.execute("delete from links where (from_type = ? and from_id = ?) or (to_type = ? and to_id = ?)",
+                         [type_, id_, type_, id_])
+        self.con.execute("delete from objects where type = ? and id = ?", [type_, id_])
 
     def list(self, type_: str, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         rows = self.con.execute("select id, title, props, version from objects where type = ? order by id limit ? offset ?",

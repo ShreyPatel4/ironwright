@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 916 622" width="916" height="622" role="img" aria-label="A recorded run of ironwright demo">
+<style>
+text{font:14px "Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#1C2127;white-space:pre}
+.bg{fill:#FFFFFF;stroke:#DCE0E5}.label{fill:#5F6B7C}.cmd{fill:#2D72D2}
+.pass{fill:#238551}.warn{fill:#C87619}.fail{fill:#CD4246}
+@media (prefers-color-scheme:dark){text{fill:#F6F7F9}.bg{fill:#111418;stroke:#2F343C}.label{fill:#ABB3BF}
+.cmd{fill:#4C90F0}.pass{fill:#32A467}.warn{fill:#EC9A3C}.fail{fill:#E76A6E}}
+@media (prefers-reduced-motion:no-preference){g{animation:in .4s ease both}}
+@keyframes in{from{opacity:0}}
+</style>
+<rect class="bg" x=".5" y=".5" width="915" height="621" rx="6"/>
+<g style="animation-delay:0.00s"><text x="24" y="34"><tspan class="cmd">$ ironwright demo</tspan></text></g>
+<g style="animation-delay:0.11s"><text x="24" y="74">Harborview Bank. Alerts in, evidence gathered, a narrative a regulator can replay, and</text></g>
+<g style="animation-delay:0.11s"><text x="24" y="94">an agent that can never close an alert.</text></g>
+<g style="animation-delay:0.95s"><text x="24" y="134"><tspan class="label">  made     </tspan> 6 old systems and exports, with 5 problems planted in them  (0.8s)</text></g>
+<g style="animation-delay:2.71s"><text x="24" y="154"><tspan class="label">  loaded   </tspan> 3,234 raw rows into 14 Iceberg tables, 0 quality checks flagged, 0 tables held back  (1.8s)</text></g>
+<g style="animation-delay:2.89s"><text x="24" y="174"><tspan class="label">  compared </tspan> against the old reports: 1 match, 3 differ for a known reason, 0 unexplained  (0.2s)</text></g>
+<g style="animation-delay:3.27s"><text x="24" y="194"><tspan class="label">  joined   </tspan> 217 source records became 166 business objects  (0.4s)</text></g>
+<g style="animation-delay:6.34s"><text x="24" y="214"><tspan class="label">  decided  </tspan> 19 cases. Policy refused the first choice in 6, 6 waited for a person  (3.1s)</text></g>
+<g style="animation-delay:6.47s"><text x="24" y="234"><tspan class="pass">  checked  </tspan> 5 of 5 layers pass against the planted answers  (0.1s)</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="274">One case: AML-26017 HIGH_RISK_GEO</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="294"><tspan class="label">  found    </tspan> A HIGH_RISK_GEO alert with no structuring pattern (0 deposits in range),</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="314">            no pass-through and no shared high-risk counterparties. Looks like a</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="334">            one-off.</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="354"><tspan class="label">  evidence </tspan> alert details, structuring signal, movement signal, counterparty network</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="374"><tspan class="fail">  refused  </tspan> &quot;close alert&quot;, by policy: forbidden by agents-never-close-alerts</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="394"><tspan class="warn">  asked    </tspan> &quot;recommend close&quot; needs a person first</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="414"><tspan class="pass">  approved </tspan> by user:aml.analyst.queue1, who is simulated here</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="434"><tspan class="label">  done     </tspan> &quot;recommend close&quot;. The old system, a stand-in here, took the write</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="474">Next</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="494">  ironwright trace --pack banking_aml --id 820e035489d74c9d  this case, step by step</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="514">  ironwright list                                            all the companies</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="534">  ironwright demo --pack retail                              another one</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="574">The company is made up, and no model was called: rules decide.</text></g>
+<g style="animation-delay:6.48s"><text x="24" y="594">The files are in ./data/demo/banking_aml. Delete that folder to clean up.</text></g>
+</svg>

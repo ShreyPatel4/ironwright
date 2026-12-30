@@ -1,5 +1,6 @@
 """ironwright command line.
 
+  ironwright demo                         one company in a few seconds, told in plain words
   ironwright list                         show packs
   ironwright run --pack retail            everything, end to end
   ironwright run --pack all               every pack
@@ -15,6 +16,8 @@ serve and platform bind 127.0.0.1. Anything else needs --host plus --i-know-this
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import ipaddress
 import json
 import shutil
@@ -117,6 +120,25 @@ def stage_export(pack, tracer, args) -> None:
     print(f"  snapshot written to {p}")
 
 
+def demo(pack, tracer, args) -> None:
+    """Every stage but export, each told in one line, then one case from start to finish."""
+    from .story import STEPS, closing, heading, step_line
+
+    print(f"\n{heading(pack)}\n")
+    for stage in STEPS:
+        said, t0 = io.StringIO(), time.time()
+        try:
+            with contextlib.redirect_stdout(said):
+                STAGES[stage](pack, tracer, args)
+        except Exception:
+            print(said.getvalue(), file=sys.stderr)
+            raise
+        print(step_line(pack, stage, time.time() - t0), flush=True)
+    print("\n".join(closing(pack)))
+    if not _load(pack, "evals")["passed"]:
+        sys.exit(1)
+
+
 def _is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -164,9 +186,9 @@ STAGES = {"generate": stage_generate, "migrate": stage_migrate, "reconcile": sta
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="ironwright", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)   # the exposure flag is spelled out in full
-    ap.add_argument("command", choices=["list", "run", "trace", "serve", "platform", "serve-platform", "auth-set", "mcp", "worker", *STAGES])
+    ap.add_argument("command", choices=["demo", "list", "run", "trace", "serve", "platform", "serve-platform", "auth-set", "mcp", "worker", *STAGES])
     ap.add_argument("--id", dest="trace_id", default=None, help="trace id for the trace command")
-    ap.add_argument("--pack", default="retail")
+    ap.add_argument("--pack", default=None, help="which company, or all (default: retail, and banking_aml for demo)")
     ap.add_argument("--seed", type=int, default=None, help="generator seed (default: the pack's own)")
     ap.add_argument("--limit", type=int, default=None, help="max agent decisions per use case")
     ap.add_argument("--port", type=int, default=8000)
@@ -176,6 +198,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--web-dir", default="web", help="where export writes data for the web demo")
     ap.add_argument("--once", action="store_true", help="worker: run at most one job, then exit")
     args = ap.parse_args(argv)
+
+    # The bank's first cases show the most: policy refuses, a person decides, the old system hears of it.
+    args.pack = args.pack or ("banking_aml" if args.command == "demo" else "retail")
 
     if args.command in ("serve", "platform") and not _is_loopback(args.host):
         if not args.i_know_this_is_exposed:
@@ -212,6 +237,8 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"[{stage}]")
                 run_stage(pack, tracer, args)
                 print(f"  ({time.time() - t0:.1f}s)")
+        elif args.command == "demo":
+            demo(pack, tracer, args)
         elif args.command in STAGES:
             STAGES[args.command](pack, tracer, args)
         elif args.command == "trace":
@@ -224,6 +251,11 @@ def main(argv: list[str] | None = None) -> None:
                 sys.exit("no traces yet, run the pipeline first")
             print(f"TRACE {target.stem}")
             print(render_tree(load_trace(target)))
+            # A person's answer starts a new trace that links back to the one that waited for it.
+            for f in files:
+                spans = load_trace(f)
+                if any(link["trace_id"] == target.stem for s in spans for link in s["links"]):
+                    print(f"\nTHEN, TRACE {f.stem}\n{render_tree(spans)}")
         elif args.command == "serve":
             from .api import create_app
             _serve(create_app(name), args)

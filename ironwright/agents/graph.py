@@ -277,12 +277,15 @@ def run_usecase(pack: Pack, usecase: str, tracer: Tracer, limit: int | None = No
             "narrative": final.get("narrative"), "grounded": final.get("grounded"),
             "proposal": {k: final.get("proposal", {}).get(k) for k in ("action", "status", "args", "attempts")},
             "review": final.get("review"),
-            "outcome": {k: final.get("outcome", {}).get(k) for k in ("status", "action", "reason", "approved_by", "created")},
+            "outcome": {k: final.get("outcome", {}).get(k) for k in ("status", "action", "reason", "approved_by", "created",
+                                                                   "action_run")},
             "interrupted": interrupted, "trace_id": first_trace, "resume_trace_id": resumed,
             "latency_ms": round((time.time() - t0) * 1000, 1),
         })
     conn.close()
     delivered = ont.deliver_outbox()
+    for r in runs:  # the outcome was noted before the old system had its say
+        r["outcome"]["writeback"] = ont.writeback_of(r["outcome"].pop("action_run"))
     ont.store.con.close()
     return {"usecase": usecase, "title": uc.get("title"), "decision": uc.get("decision"),
             "agent": uc["agent"], "llm": llm.model, "runs": runs, "outbox": delivered}

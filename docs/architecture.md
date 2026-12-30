@@ -75,7 +75,7 @@ Policy runs first on purpose. An agent that isn't allowed to cancel a shipment s
 "denied", not a helpful hint about which parameter it got wrong.
 
 The **outbox** worker writes back to the legacy systems with retries. If a system rejects a write,
-the worker restores the before image (compensation) and records why.
+the worker restores the before image, removes any object the action created (compensation) and records why.
 
 ## 4. Application: agents
 
