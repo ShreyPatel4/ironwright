@@ -675,6 +675,37 @@ def test_a_renamed_column_is_followed_through_the_model(root):
     assert kinds(record)["missing_column:customer"]["ontology"] == [{"kind": "object", "name": "Order"}]
 
 
+def drafted_with_rename():
+    """The model as the drafter writes it, with customer leaving silver as buyer."""
+    from ironwright.ingest import silver_draft as sd
+    make("csv")
+    sd.redraft(DEV_ORG_ID, SLUG, lambda _: None)
+    return sd, sd.apply_choices(DEV_ORG_ID, SLUG, [], {"orders": {"customer": "buyer"}})["models"]
+
+
+def test_a_rename_in_a_drafted_model_is_followed_too(root):
+    from ironwright.ingest import drift
+    _, files = drafted_with_rename()
+    ontology = {"object_types": {"Order": {"sources": [{"table": "silver.orders", "key": "order_id", "fields": {"who": "buyer"}}]}}}
+    models = [("silver", "orders", sql) for sql in files.values()]
+    assert drift.ontology_uses("orders", "customer", ontology, models) == [{"kind": "object", "name": "Order"}]
+    assert drift.ontology_uses("orders", "amount", ontology, models) == []
+
+
+def test_a_renamed_column_that_leaves_the_file_does_not_block_the_next_draft(root):
+    sd, _ = drafted_with_rename()
+    add("csv", base_rows(), ["order_id", "amount"])
+    columns = [c for c in wt._spec_of(wt._existing(DEV_ORG_ID, SLUG))["sources"][0]["columns"] if c["name"] != "customer"]
+    wt.update_source_spec(DEV_ORG_ID, SLUG, "orders", columns=columns)
+    kept = sd.read_saved(DEV_ORG_ID, SLUG)["renames"]
+    assert kept == {"orders": {"customer": "buyer"}}
+    assert "buyer" not in "".join(sd.apply_choices(DEV_ORG_ID, SLUG, [], kept)["models"].values())  # Map sends them back
+    sd.redraft(DEV_ORG_ID, SLUG, lambda _: None)
+    assert sd.read_saved(DEV_ORG_ID, SLUG)["renames"] == {"orders": {}}
+    with pytest.raises(sd.DraftError, match="no column nope"):
+        sd.apply_choices(DEV_ORG_ID, SLUG, [], {"orders": {"nope": "x"}})
+
+
 def test_a_link_reading_the_column_is_flagged(root):
     ontology = {"object_types": {"Order": {"sources": [
         {"system": "orders", "table": "silver.orders", "key": "order_id", "fields": {"amount": "amount"}}]},

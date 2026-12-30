@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Err } from "../components.jsx";
+import { Err, ReadOnlyNote } from "../components.jsx";
 
 // The gold contract and what the bridge planner makes of it. Every status on this page
 // comes from the server's rules. The page draws them and never decides one.
@@ -105,6 +105,8 @@ export default function Gold({ ws }) {
         for you to edit.</p>
       <Err e={err} />
 
+      <ReadOnlyNote ws={ws} />
+      {!ws.read_only && <>
       <h3>Draft from your use cases</h3>
       <p className="note">One question per line. The draft is not saved until you save it below.</p>
       <textarea aria-label="use cases" onChange={(e) => setAsks(e.target.value)}
@@ -115,12 +117,13 @@ export default function Gold({ ws }) {
           {draft.valid ? "the draft validates" : "the draft needs work"}</span>}
       </div>
       {draft && <p className="note">{draft.note}{draft.errors.length ? ` ${draft.errors[0]}` : ""}</p>}
+      </>}
 
       <h3>The contract</h3>
-      <textarea aria-label="gold contract" className="mono" onChange={(e) => setText(e.target.value)}
+      <textarea aria-label="gold contract" className="mono" readOnly={!!ws.read_only} onChange={(e) => setText(e.target.value)}
                 placeholder="kind: gold-contract" spellCheck={false} style={{ minHeight: 280 }} value={text} />
       <div className="row">
-        <button className="btn" disabled={busy || !text.trim()} onClick={save}>Save contract</button>
+        {!ws.read_only && <button className="btn" disabled={busy || !text.trim()} onClick={save}>Save contract</button>}
         <span className="note">{saved ? "saved as gold.yaml in this workspace" : "nothing saved yet"}</span>
       </div>
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Err } from "../components.jsx";
+import { Err, ReadOnlyNote } from "../components.jsx";
 
 function Tree({ roles }) {
   const byParent = {};
@@ -84,13 +84,14 @@ export default function Organization({ ws, onDeleted }) {
         </tbody>
       </table></div>
 
-      <div className="row" style={{ marginTop: 26 }}>
+      <ReadOnlyNote ws={ws} />
+      {!ws.read_only && <div className="row" style={{ marginTop: 26 }}>
         <button className="btn danger" onClick={remove}>
           {confirming ? "Click again to delete this organization" : "Delete organization"}
         </button>
         {confirming && <span className="note">Deletes the generated files under your data root.
           Packs cannot be deleted; this can, because you made it.</span>}
-      </div>
+      </div>}
     </>
   );
 }

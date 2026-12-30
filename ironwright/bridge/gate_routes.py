@@ -101,7 +101,8 @@ def _supervisor(c: Ctx, name: str, store: gate.BridgeStore, sample_rows: int,
         if saved is None:
             raise HTTPException(422, "this workspace has no silver draft yet: queue a silver_draft job first")
         spec = wt._normalize(c.org_id, raw, wt._read_models(d))
-        agent = supervisor.SilverBuilder(saved["draft"], spec, saved["declined"], saved["renames"])
+        agent = supervisor.SilverBuilder(saved["draft"], spec, saved["declined"],
+                                         sd.live_renames(saved["renames"], spec["sources"], saved["renames"]))
         bronze = {s["name"]: read_upload(s) for s in spec["sources"]}
     except (sd.DraftError, IngestError, wt.WorkspaceError) as e:
         raise HTTPException(422, str(e)) from e

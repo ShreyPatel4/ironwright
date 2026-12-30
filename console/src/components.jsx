@@ -10,9 +10,15 @@ export function Badge({ v }) {
   );
 }
 
-// A shared demo: the server says so per workspace, and would refuse these writes anyway.
+// A shared demo, or a viewer anywhere: the server would refuse these writes anyway.
+// `viewer` is "demo" for someone who came in by the demo door, and "org" for a member.
 export function ReadOnlyNote({ ws }) {
   if (!ws?.read_only) return null;
+  if (ws.viewer) {
+    return <p className="note">You are a viewer here. You can read everything and change nothing.
+      {ws.shared ? " Asking a question needs the member role." : " Asking and running need the member role, and some changes need an admin."}
+      {ws.viewer === "org" && " An admin of your org can change your role."}</p>;
+  }
   return <p className="note">This demo is read only. You can read it and Ask it. To run or change
     anything, make a workspace from your own files.</p>;
 }

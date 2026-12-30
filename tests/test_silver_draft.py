@@ -235,6 +235,111 @@ def test_a_type_chosen_in_the_map_step_wins(tenant):
     assert all(isinstance(r[2], float) for r in rows)
 
 
+def picked(workspace: dict, made: dict, name: str, folder: Path, column: str, kind: str) -> list:
+    """The column's values when a human picks this type on Map."""
+    spec = next(s for s in workspace["sources"] if s["name"] == name)
+    spec["columns"] = [{**c, "type": kind} if c["name"] == column else c for c in spec["columns"]]
+    return [r[column] for r in run(workspace, made, name, folder)]
+
+
+def test_picking_date_on_a_text_column_reads_every_format_the_profile_saw(tmp_path):
+    workspace, made = text_build(tmp_path, visits="visit_id,day_of\nV1,2026-01-03\nV2,14.02.2026\nV3,03/15/2026\nV4,soon\n")
+    assert next(c for c in workspace["sources"][0]["columns"] if c["name"] == "day_of")["type"] == "string"
+    got = picked(workspace, made, "visits", tmp_path, "day_of", "date")
+    assert sorted(got, key=str) == [dt.date(2026, 1, 3), dt.date(2026, 2, 14), dt.date(2026, 3, 15), None]
+
+
+@pytest.mark.parametrize("kind", ["decimal(18,2)", "decimal(12,4)", "double"])
+def test_picking_a_number_on_a_money_column_drops_the_symbol_first(tmp_path, kind):
+    """Both a column I kept as text and one I cast already."""
+    workspace, made = text_build(tmp_path, bills='bill_id,due,paid\nB1,"$1,200.50","$1,000.25"\nB2,$3.00,$4.50\nB3,ask,$5.00\n')
+    assert [c["type"] for c in workspace["sources"][0]["columns"]] == ["string", "string", "decimal(18,2)"]
+    due = picked(workspace, made, "bills", tmp_path, "due", kind)
+    paid = picked(workspace, made, "bills", tmp_path, "paid", kind)
+    assert sorted(float(v) for v in due if v is not None) == [3.0, 1200.5]
+    assert sorted(float(v) for v in paid) == [4.5, 5.0, 1000.25]
+
+
+def test_a_draft_from_a_spec_that_already_has_the_picked_type_reads_the_same(tmp_path):
+    """Regenerate starts from the workspace's spec, where the human's type is the type."""
+    p = tmp_path / "visits.csv"
+    p.write_text("visit_id,day_of,fee\nV1,2026-01-03,$1.50\nV2,14.02.2026,$2.50\nV3,soon,free\n")
+    profile = profile_files([(p.name, p.read_bytes())])
+    workspace = propose(profile, UPLOAD)["workspace"]
+    for c in workspace["sources"][0]["columns"]:
+        c["type"] = {"day_of": "date", "fee": "decimal(18,2)"}.get(c["name"], c["type"])
+    made = sd.draft(profile, workspace, lambda s: read_upload({**s, "kind": "upload", "upload_path": str(p)}))
+    rows = {r["visit_id"]: (r["day_of"], r["fee"]) for r in run(workspace, made, "visits", tmp_path)}
+    assert rows == {"V1": (dt.date(2026, 1, 3), Decimal("1.50")), "V2": (dt.date(2026, 2, 14), Decimal("2.50")), "V3": (None, None)}
+
+
+def test_a_draft_kept_from_before_this_still_assembles(tmp_path):
+    workspace, made = text_build(tmp_path, visits="visit_id,day_of\nV1,2026-01-03\nV2,2026-01-04\nV3,soon\n")
+    for c in made["sources"][0]["columns"]:
+        c.pop("near", None)
+    assert picked(workspace, made, "visits", tmp_path, "day_of", "date").count(None) == 1
+
+
+MIXED = {
+    "money": (["$1,200.50"] * 9 + ["€12,50", "€1.234,56", "$007", "1,2,3", "12 34", "5e3", "ask", "$-4", "-$4.25"],
+              ["decimal(18,2)", "decimal(12,4)", "double", "int"]),
+    "numbers": (["12", "3.5", "-7", "0", "0.25", "+6"] * 3 + ["n", "1e3", "0x1F", "1,200", ".5", "inf", "007"],
+                ["decimal(18,2)", "double"]),
+    "dates": (["2026-01-03", "14.02.2026", "03/15/2026", "1/4/26", "4-Jan-2026", "9999-12-31", "1753-01-01"] * 2
+              + ["0026-01-01", "20260103", "2026-13-01", "2026", "soon", "1/4/126", "epoch"], ["date", "timestamp"]),
+    "times": (["2026-01-03", "2026-01-05 10:00:00", "2026-01-06T11:00:00", "2026-01-07 09:30"] * 2 + ["10:00", "soon", "now"],
+              ["date", "timestamp"]),
+}
+
+
+@pytest.mark.parametrize("case,kind", [(c, k) for c, (_, kinds) in MIXED.items() for k in kinds])
+def test_picking_a_type_reads_what_the_profile_counted_and_no_more(tmp_path, case, kind):
+    """The price on Map is a promise. €12,50 said "becomes null" and came out as 1250."""
+    values = MIXED[case][0]
+    body = "\n".join(["row_id,v", *[f'R{i:02d},"{v}"' for i, v in enumerate(values)]]) + "\n"
+    workspace, made = text_build(tmp_path, things=body)
+    near = next(c for c in profile_files([("t.csv", body.encode())])["files"][0]["columns"] if c["name"] == "v")["near"]
+    got = picked(workspace, made, "things", tmp_path, "v", kind)
+    assert (len(got), sum(v is not None for v in got)) == (near["of"], near["fits"])
+    if case in ("dates", "times"):
+        assert all(v.year >= 1000 for v in got if v is not None)
+
+
+def test_a_cast_i_propose_myself_is_as_strict(tmp_path):
+    rows = "".join(f'B{i},"${i}.00"\n' for i in range(1, 25)) + 'B25,"€12,50"\n'
+    workspace, made = text_build(tmp_path, bills="bill_id,due\n" + rows)
+    got = {r["bill_id"]: r["due"] for r in run(workspace, made, "bills", tmp_path)}
+    assert (got["B24"], got["B25"]) == (Decimal("24.00"), None)
+    assert decision(made, "bills", "bills.cast.due")["lost"] == 1
+
+
+def test_a_two_digit_year_beside_a_four_digit_one_is_not_the_year_26(tmp_path):
+    workspace, made = text_build(tmp_path, visits="visit_id,day_of\nV1,01/03/2026\nV2,1/4/26\n")
+    assert {r["day_of"] for r in run(workspace, made, "visits", tmp_path)} == {dt.date(2026, 1, 3), dt.date(2026, 1, 4)}
+
+
+def test_a_draft_kept_from_before_keeps_the_sql_it_had(tmp_path):
+    """A person may have approved that SQL at the gate."""
+    workspace, made = text_build(tmp_path, bills='bill_id,due,day_of\nB1,"$1,200.50",2026-01-03\nB2,$3.00,01/14/2026\n')
+    for c in made["sources"][0]["columns"]:
+        c.pop("strict")
+    sql = sd.assemble(made["sources"][0], workspace["sources"][0], set(), {})
+    assert "case when" not in sql.replace("case when lower(trim(", "")
+    assert "regexp_replace(trim(\"due\")" in sql
+
+
+def test_an_accented_header_loads_under_its_old_name_and_leaves_silver_under_the_readable_one(tmp_path):
+    p = tmp_path / "bills.csv"
+    p.write_text("Bill ID,Preis,Ünït Prïce €\nB1,4,1.50\nB2,5,2.50\n")
+    profile = profile_files([(p.name, p.read_bytes())])
+    proposal = propose(profile, UPLOAD)
+    offer = next(d for d in proposal["decisions"] if d["path"] == "sources[0].columns[2].rename")
+    assert offer["value"] == "unit_price"
+    workspace, made = build(p)
+    rows = run(workspace, made, "bills", tmp_path, renames={"n_t_pr_ce": offer["value"]})
+    assert sorted(r["unit_price"] for r in rows) == [Decimal("1.50"), Decimal("2.50")]
+
+
 def test_a_key_ticked_in_the_map_step_is_the_one_it_collapses_on(tmp_path):
     workspace, made = text_build(tmp_path, things="thing_id,serial,note\nT1,A,x\nT2,A,y\nT3,B,z\n")
     spec = workspace["sources"][0]

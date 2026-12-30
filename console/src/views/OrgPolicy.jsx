@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Err } from "../components.jsx";
+import { Err, ReadOnlyNote } from "../components.jsx";
 
 /* Governance for a created organization: policy generated from the org
    chart, applied only through this reviewed diff, plus the escalation
@@ -44,7 +44,8 @@ export default function OrgPolicy({ ws }) {
         diff below, every application is logged, and hand-written rules always win over
         generated ones.</p>
       <Err e={err} />
-      <div className="row">
+      <ReadOnlyNote ws={ws} />
+      {!ws.read_only && <div className="row">
         <label className="note" htmlFor="op-approver">acting as</label>
         <input id="op-approver" onChange={(e) => setApprover(e.target.value)}
                placeholder="who approves this application, e.g. user:…"
@@ -53,7 +54,7 @@ export default function OrgPolicy({ ws }) {
           Apply {d ? `(${d.added.length} added, ${d.removed.length} removed)` : ""}
         </button>
         {applied && <span aria-live="polite" className="badge ok">applied · logged</span>}
-      </div>
+      </div>}
       {(preview?.conflicts ?? []).length > 0 && (
         <p className="note" style={{ color: "var(--danger)" }}>
           {preview.conflicts.length} conflict(s) with hand-written rules; the generated rule
@@ -90,11 +91,11 @@ export default function OrgPolicy({ ws }) {
       <h3>Escalations</h3>
       <p className="note">A grant becomes a narrow policy rule for one principal, one action,
         one object, until the expiry you set. It lands through the same generated file and log.</p>
-      <div className="row">
+      {!ws.read_only && <div className="row">
         <label className="note" htmlFor="op-exp">grant expires (ISO date)</label>
         <input id="op-exp" onChange={(e) => setExpires(e.target.value)}
                placeholder="2026-11-01" style={{ width: 130 }} type="text" value={expires} />
-      </div>
+      </div>}
       {escs.length === 0 ? <p className="note">No pending escalations.</p> : (
         <div className="scroll"><table>
           <thead><tr><th>id</th><th>principal</th><th>wants</th><th>on</th><th>denied by</th><th>owner</th><th></th></tr></thead>
@@ -104,9 +105,11 @@ export default function OrgPolicy({ ws }) {
               <td className="mono">{e.action}</td><td className="mono">{e.object_id}</td>
               <td className="mono">{e.denying_rule}</td><td className="mono">{e.owner_role}</td>
               <td style={{ whiteSpace: "nowrap" }}>
-                <button className="btn" disabled={!expires} onClick={() => decideEsc(e.id, "grant")}
-                        title={expires ? "" : "set an expiry first"}>Grant</button>{" "}
-                <button className="btn danger" onClick={() => decideEsc(e.id, "deny")}>Deny</button>
+                {!ws.read_only && <>
+                  <button className="btn" disabled={!expires} onClick={() => decideEsc(e.id, "grant")}
+                          title={expires ? "" : "set an expiry first"}>Grant</button>{" "}
+                  <button className="btn danger" onClick={() => decideEsc(e.id, "deny")}>Deny</button>
+                </>}
               </td>
             </tr>))}
           </tbody>

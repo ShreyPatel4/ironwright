@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Err } from "./components.jsx";
 import { api } from "./api.js";
 import { parse, useRoute } from "./route.js";
@@ -272,7 +272,10 @@ export default function App() {
       : { at: "workspaces" });
   }, [go, route, session, setupFirst, workspaces]);
 
-  const ws = workspaces?.find((w) => w.name === wsName) ?? null;
+  // A viewer may write nowhere, so every view gets a workspace that says read only.
+  const viewer = session?.role === "viewer" ? (session.demo ? "demo" : "org") : null;
+  const found = workspaces?.find((w) => w.name === wsName) ?? null;
+  const ws = useMemo(() => (found && viewer ? { ...found, shared: found.read_only, read_only: true, viewer } : found), [found, viewer]);
   // Only a place that exists is worth remembering. A dead link does not replace it.
   const place = ws && view ? JSON.stringify({ ws: ws.name, view }) : null;
   useEffect(() => {
@@ -453,17 +456,17 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <NewOrganization onCreated={async (name) => {
+            {!viewer && <NewOrganization onCreated={async (name) => {
               setOrgFormOpen(false);
               const w = await refresh();
               const created = w.find((x) => x.name === name);
               // It can take a while. If you moved on, you stay where you are.
               if (created && ["workspaces", "short"].includes(whereNow().at)) openWorkspace(created);
-            }} startOpen={orgFormOpen} />
-            <p className="note" style={{ marginTop: 16 }}>
+            }} startOpen={orgFormOpen} />}
+            {!viewer && <p className="note" style={{ marginTop: 16 }}>
               Want your own data in here? <a href="#setup" onClick={(e) => { e.preventDefault(); go({ at: "setup" }); }}>
               Open the setup wizard</a>.
-            </p>
+            </p>}
           </>
         )}
         {hiddenHere && <p className="note">{TENANT_HIDDEN_REASON}</p>}

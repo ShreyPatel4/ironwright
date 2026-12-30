@@ -9,14 +9,33 @@ import { canAdmin, Loading, Panel } from "./shared.jsx";
    contract lets a column change its name or its type. The server drafted that model and
    the server writes it. All this form sends is what the human chose. */
 
-const TYPES = ["string", "int", "bigint", "double", "boolean", "date", "timestamp"];
+const TYPES = ["string", "int", "bigint", "double", "decimal(18,2)", "boolean", "date", "timestamp"];
 const IDENT = /^[a-z][a-z0-9_]{0,62}$/;
-function toDraft(workspace) {
-  return workspace.sources.map((s) => ({
+function toDraft({ workspace, decisions }) {
+  // The type most values have, where I kept the text because too many do not fit it.
+  const near = Object.fromEntries(decisions.filter((d) => d.could_be).map((d) => [d.path, d.could_be]));
+  // A header like Prïce is pr_ce in bronze, and price is the name I propose for silver.
+  const better = Object.fromEntries(decisions.filter((d) => d.path.endsWith(".rename")).map((d) => [d.path, d.value]));
+  return workspace.sources.map((s, i) => ({
     ...s,
-    columns: s.columns.map((c) => ({ source: c.name, name: c.name, type: c.type,
-                                     key: !!c.key, keep: true })),
+    columns: s.columns.map((c, j) => ({ source: c.name, name: better[`sources[${i}].columns[${j}].rename`] ?? c.name, type: c.type,
+                                        key: !!c.key, keep: true,
+                                        near: near[`sources[${i}].columns[${j}].type`] })),
   }));
+}
+
+function NearNote({ column: { near, source, type, keep } }) {
+  if (!near || !keep) return null;
+  const isTime = (t) => t === "date" || t === "timestamp";
+  if (type !== "string" && (type === "boolean" || isTime(type) !== isTime(near.type))) return null;
+  const lost = near.of - near.fits;
+  return (
+    <p className="note" style={{ margin: "8px 0 0" }}>
+      <span className="mono">{source}</span>: {type === "string"
+        ? `${near.fits} of ${near.of} values fit ${near.type}. I kept the text. Pick it and the other ${lost} ${lost === 1 ? "becomes" : "become"} null.`
+        : `${type === near.type || isTime(type) ? "" : "At least "}${lost} of ${near.of} values ${lost === 1 ? "does" : "do"} not fit and ${lost === 1 ? "becomes" : "become"} null.`}
+    </p>
+  );
 }
 
 export function renamesOf(draft) {
@@ -87,7 +106,7 @@ function SkipRecords({ source, proposed, skips, locked, onChange }) {
 
 function SourceForm({ source, proposed, skips, locked, onChange, onSkips }) {
   const set = (i, patch) => onChange(source.columns.map((c, j) => (j === i ? { ...c, ...patch } : c)));
-  const options = (c) => [...new Set([...TYPES, c.type])];
+  const options = (c) => [...new Set([...TYPES, ...(c.near ? [c.near.type] : []), c.type])];
   return (
     <Panel>
       <b className="mono">{source.name}</b>
@@ -118,6 +137,7 @@ function SourceForm({ source, proposed, skips, locked, onChange, onSkips }) {
           </tbody>
         </table>
       </div>
+      {source.columns.map((c) => <NearNote column={c} key={c.source} />)}
       <SkipRecords locked={locked} onChange={onSkips} proposed={proposed} skips={skips} source={source.name} />
     </Panel>
   );
@@ -175,7 +195,7 @@ export default function MapStep({ journey, advance }) {
   useEffect(() => {
     if (!upload) return;
     api.uploadProposal(upload.id)
-      .then((p) => { setProposal(p); setDraft(toDraft(p.workspace)); setSilver(p.silver ?? null); setSkips(p.records ?? {}); })
+      .then((p) => { setProposal(p); setDraft(toDraft(p)); setSilver(p.silver ?? null); setSkips(p.records ?? {}); })
       .catch(setErr);
   }, [upload?.id]);
 

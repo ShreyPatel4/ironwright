@@ -49,7 +49,10 @@ from .profiler import (
     _ORDER_PAIRS,
     _TIMESTAMP_FORMATS,
     MAX_FILES,
+    MIN_YEAR,
+    MONEY,
     NULL_TOKENS,
+    NUMBER,
     profile_files,
 )
 
@@ -62,7 +65,7 @@ _RECENT = re.compile(r"(^|_)(updated|modified|changed|latest|last|as_of)(_|$)")
 _TEXT = ("string", "varchar")
 _TEMPORAL = ("date", "timestamp")
 _WHOLE = ("int", "integer", "bigint")
-_CASTS = {"currency", "date", "timestamp", "boolean", "plain"}
+_CASTS = {"currency", "number", "date", "timestamp", "boolean", "plain"}
 _FORMATS = (*_DATE_FORMATS, _COMPACT_DATE, *_TIMESTAMP_FORMATS)
 _NULLS = ", ".join(f"'{t}'" for t in sorted(NULL_TOKENS))
 _MONEY_NOISE = r"'[$€£,\s]'"
@@ -93,14 +96,15 @@ def _cleaned_text(raw: str, column: dict[str, Any], declined: set[str]) -> str:
 
 
 def _formats(column: dict[str, Any]) -> list[str]:
-    formats = column.get("formats") or []
+    formats = column.get("formats") or (column.get("near") or {}).get("formats") or []
     if any(f not in _FORMATS for f in formats):
         raise DraftError(f"{column['name']}: that date format is not one I know")
     return list(formats)
 
 
 def _cast_kind(column: dict[str, Any], spec_type: str) -> str | None:
-    """A type the human chose in the Map step wins over the one the profile saw."""
+    """A type the human chose in the Map step wins over the one the profile saw. What the
+    profile saw still decides how to read the text: $1,200.50 is no number until the symbol goes."""
     if spec_type in _TEXT:
         return None
     if spec_type == column["type"]:
@@ -108,7 +112,11 @@ def _cast_kind(column: dict[str, Any], spec_type: str) -> str | None:
         if kind is not None and kind not in _CASTS:
             raise DraftError(f"{column['name']}: that cast is not one I know")
         return kind
-    return spec_type if spec_type in (*_TEMPORAL, "boolean") else "plain"
+    if spec_type in (*_TEMPORAL, "boolean"):
+        return spec_type
+    seen = (column.get("near") or {}).get("cast") or column["cast"]
+    # A draft kept from before `strict` keeps the SQL it had, since a person may have approved it.
+    return seen if column.get("strict") and seen in ("currency", "number") else "plain"
 
 
 def _sql_type(spec_type: str) -> str:
@@ -118,13 +126,22 @@ def _sql_type(spec_type: str) -> str:
     return "bigint" if spec_type in ("int", "integer") else spec_type
 
 
-def _cast(text: str, kind: str, spec_type: str, formats: list[str]) -> str:
+def _cast(text: str, kind: str, spec_type: str, formats: list[str], strict: bool = False) -> str:
+    """`strict` reads the values the profile counted and no others. Without it €12,50 loses its
+    comma and becomes 1250, and 1/4/26 becomes a day in the year 26."""
     x = f"trim({text})"
+    if strict and kind in ("currency", "number"):
+        fits = _literal(rf"\s*{MONEY if kind == 'currency' else NUMBER}\s*")
+        return (f"case when regexp_full_match({x}, {fits}) then "
+                f"try_cast(regexp_replace({x}, {_MONEY_NOISE}, '', 'g') as {_sql_type(spec_type)}) end")
     if kind == "currency":
         return f"try_cast(regexp_replace({x}, {_MONEY_NOISE}, '', 'g') as {_sql_type(spec_type)})"
     if kind in _TEMPORAL and formats:
-        parsed = ", ".join(f"try_strptime({x}, {_literal(f)})" for f in formats)
-        return f"coalesce({parsed})::{kind}"
+        reads = [f"try_strptime({x}, {_literal(f)})" for f in formats]
+        parsed = ", ".join(f"case when year({r}) >= {MIN_YEAR} then {r} end" if strict else r for r in reads)
+        read = f"coalesce({parsed})::{kind}"
+        # DuckDB reads the word epoch as a day, whatever the format.
+        return f"case when regexp_matches({x}, '[0-9]') then {read} end" if strict else read
     if kind == "boolean":
         return (f"case when lower({x}) in ('y', 'yes', 't', 'true') then true "
                 f"when lower({x}) in ('n', 'no', 'f', 'false') then false end")
@@ -138,7 +155,7 @@ def _column_sql(column: dict[str, Any], spec_type: str, declined: set[str]) -> t
     kind = _cast_kind(column, spec_type)
     if kind is None or column["cast_id"] in declined:
         return text, False
-    return _cast(text, kind, spec_type, _formats(column)), kind in _TEMPORAL
+    return _cast(text, kind, spec_type, _formats(column), column.get("strict", False)), kind in _TEMPORAL
 
 
 # ---------------------------------------------------------------- one source, as stages
@@ -327,7 +344,7 @@ def _choose_key(con: duckdb.DuckDBPyConnection, name: str, profile_file: dict[st
 def _plan_column(con: duckdb.DuckDBPyConnection, name: str, column: str, kind: str, key_like: bool,
                  rows: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     raw = _quote(column)
-    plan: dict[str, Any] = {"name": column, "type": kind, "cast": None, "cast_id": f"{name}.cast.{column}"}
+    plan: dict[str, Any] = {"name": column, "type": kind, "strict": True, "cast": None, "cast_id": f"{name}.cast.{column}"}
     decisions = []
     tokens = _count(con, f"select count(*) from bronze_{name} where lower(trim({raw})) in ({_NULLS})")
     if tokens:
@@ -353,7 +370,8 @@ def _plan_column(con: duckdb.DuckDBPyConnection, name: str, column: str, kind: s
 
 
 def _plan_cast(kind: str, profile_col: dict[str, Any] | None) -> tuple[str | None, list[str]]:
-    seen = (profile_col or {}).get("formats") or {}
+    near = (profile_col or {}).get("near") or {}
+    seen = (profile_col or {}).get("formats") or near.get("formats") or {}
     single = (profile_col or {}).get("format")
     formats = [f for f in _FORMATS if f in seen or f == single]
     if kind in _TEXT:
@@ -362,14 +380,14 @@ def _plan_cast(kind: str, profile_col: dict[str, Any] | None) -> tuple[str | Non
         return kind, formats
     if kind == "boolean":
         return "boolean", []
-    cleaning = (profile_col or {}).get("cleaning") or {}
-    return ("currency" if cleaning.get("kind") == "currency" else "plain"), []
+    cleaning = (profile_col or {}).get("cleaning") or near
+    return (cleaning["kind"] if cleaning.get("kind") in ("currency", "number") else "plain"), []
 
 
 def _cast_decision(con: duckdb.DuckDBPyConnection, name: str, plan: dict[str, Any], rows: int, confidence: float) -> dict[str, Any]:
     column, kind = plan["name"], plan["type"]
     text = _cleaned_text(_quote(column), plan, set())
-    casted = _cast(text, plan["cast"], kind, _formats(plan))
+    casted = _cast(text, plan["cast"], kind, _formats(plan), True)
     filled, lost = con.execute(f"select count(v), count(*) filter (where v is not null and c is null) "
                                f"from (select {text} as v, {casted} as c from bronze_{name})").fetchone()
     how = {"currency": f"I drop the currency symbols and commas in {column} and read it as {kind}.",
@@ -408,6 +426,10 @@ def _draft_source(name: str, f: dict[str, Any], spec: dict[str, Any], table: pa.
             key_like = bool(_KEY_LIKE.search(col["name"])) or col["name"] in joined
             one, more = _plan_column(con, name, col["name"], col["type"], key_like, rows)
             one["cast"], one["formats"] = _plan_cast(col["type"], profiled.get(col["name"]))
+            near = (profiled.get(col["name"]) or {}).get("near")
+            if near and col["type"] in _TEXT:  # for a human who picks the type most values have
+                kind, formats = _plan_cast(near["type"], profiled[col["name"]])
+                one["near"] = {"cast": kind, "formats": formats}
             plan.append(one)
             decisions += more
         cleaned = {p["name"]: _cleaned_text(_quote(p["name"]), p, set()) for p in plan}
@@ -632,6 +654,17 @@ def _write_models(d: Path, files: dict[str, str]) -> None:
         wt._replace(folder / name, sql)
 
 
+def live_renames(renames: dict[str, dict[str, str]], sources: list[dict[str, Any]],
+                 kept: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Without the kept renames of columns that have since left the spec. Nobody asked for
+    those just now, so they are no mistake to refuse. A rename that was never kept stays, and
+    if no column has that name the answer is an error."""
+    has = {s["name"]: {c["name"] for c in s["columns"]} for s in sources}
+    out = {s: {old: new for old, new in names.items()
+               if old in has.get(s, ()) or (kept.get(s) or {}).get(old) != new} for s, names in renames.items()}
+    return {s: names for s, names in out.items() if names or s in has}
+
+
 def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str, dict[str, str]],
                   by: str = "") -> dict[str, Any]:
     """Regenerate: the kept draft with these choices becomes models/silver. Reads no rows.
@@ -644,6 +677,7 @@ def apply_choices(org_id: str, slug: str, declined: list[str], renames: dict[str
         raise DraftError("this workspace has no silver draft yet: queue a silver_draft job first")
     d = wt._existing(org_id, slug)
     spec = wt._normalize(org_id, wt._spec_of(d), wt._read_models(d))
+    renames = live_renames(renames, spec["sources"], saved["renames"])
     files = models(saved["draft"], spec, declined, renames)
     with layer_lock(d):  # a promotion between the question and the write would be undone
         gated = has_promoted(d, "silver")
@@ -661,7 +695,7 @@ def _profile_together(sources: list[dict[str, Any]]) -> tuple[dict[str, Any], li
              for s, n in zip(sources, given, strict=True)]
     out: dict[str, Any] = {"files": [], "candidate_joins": []}
     for at in range(0, len(named), MAX_FILES):  # past the profiler's cap, in groups
-        got = profile_files((s["upload"], Path(s["upload_path"]).read_bytes) for s in named[at:at + MAX_FILES])
+        got = profile_files(((s["upload"], Path(s["upload_path"]).read_bytes) for s in named[at:at + MAX_FILES]), loaded=True)
         out = {k: out[k] + got[k] for k in out}
     return out, named
 
@@ -695,7 +729,8 @@ def redraft(org_id: str, slug: str, log: Callable[[str], Any], by: str = "",
             fresh = _with_joined(only, profile, named)
             kept = {s["name"]: s for s in saved.get("draft", {}).get("sources", []) if s["name"] not in fresh}
             made = {"sources": [kept.get(s["name"], s) for s in made["sources"]]}
-        _save(org_id, slug, made, set(saved["declined"]) & known_ids(made), saved["renames"], by)
+        _save(org_id, slug, made, set(saved["declined"]) & known_ids(made),
+              live_renames(saved["renames"], spec["sources"], saved["renames"]), by)
     sources = made["sources"]
     log(f"[{slug}] drafted silver for {len(_draftable(made))} of {len(sources)} sources")
     return {"sources": len(sources), "drafted": len(_draftable(made)),

@@ -50,6 +50,12 @@ def _column(col: dict[str, Any], path: str, is_key: bool, key: dict[str, Any] | 
     decisions = [_decision(f"{path}.type", kind, col["confidence"], reason)]
     if cleaning:
         decisions[0]["cast"] = cleaning
+    if col.get("near"):  # what Map offers beside string, with the price of taking it
+        near = col["near"]
+        decisions[0]["could_be"] = {"type": near["type"], "fits": near["fits"], "of": near["of"]}
+    if col.get("readable"):
+        decisions.append(_decision(f"{path}.rename", col["readable"], 0.9, f"The header has letters that a bronze name cannot hold, "
+                                   f"so bronze says {col['name']}. I propose {col['readable']} in silver."))
     if col["type"] in _TEMPORAL and not cleaning:
         decisions.append(_decision(f"{path}.format", col["format"], col["confidence"],
                                    "I have no setting for a date format yet, so I record the format here.", gap=True))

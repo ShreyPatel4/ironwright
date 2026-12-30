@@ -791,6 +791,17 @@ def test_the_map_step_cannot_undo_what_a_person_approved(client):
     assert "policy_holder" in next((d / "models" / "silver").glob("*policies.sql")).read_text()
 
 
+def test_a_renamed_column_that_left_the_spec_does_not_block_a_run(client):
+    owner = signup(client, "ann@example.com", "Org Ann")
+    d = workspace(client, owner)
+    assert _rewrite(client, owner, policies={"premium": "yearly_premium"}).status_code == 200
+    policies = next(s for s in wt._spec_of(d)["sources"] if s["name"] == "policies")
+    wt.update_source_spec(owner["org_id"], SLUG, "policies", columns=[c for c in policies["columns"] if c["name"] != "premium"])
+    card = _card(client, owner, start_run(client, owner))
+    added = [ln for text in card["diff"].values() for ln in text.splitlines() if ln.startswith("+")]
+    assert added and not any("yearly_premium" in ln for ln in added)
+
+
 def test_a_card_made_before_the_live_models_changed_is_refused(client):
     owner = signup(client, "ann@example.com", "Org Ann")
     admin = join_as(client, owner, "bo", "admin")

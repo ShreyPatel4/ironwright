@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Err } from "../components.jsx";
+import { Err, ReadOnlyNote } from "../components.jsx";
 import ActionButton from "./ActionButton.jsx";
 
 export default function Ontology({ ws }) {
@@ -105,6 +105,7 @@ export default function Ontology({ ws }) {
               <p className="mono">{(detail._neighbors ?? []).map((n) => JSON.stringify(n)).join("  ") || "none"}</p>
 
               <h3>What may {detail._as} do here?</h3>
+              <ReadOnlyNote ws={ws} />
               <div className="row">
                 {(detail._allowed_actions ?? []).map((a) => (
                   <span key={a.action} style={{ whiteSpace: "nowrap" }}>
@@ -119,7 +120,7 @@ export default function Ontology({ ws }) {
                   </span>
                 ))}
               </div>
-              {ws.kind === "workspace" && (detail._allowed_actions ?? []).some((a) => a.allowed) && (
+              {ws.kind === "workspace" && !ws.read_only && (detail._allowed_actions ?? []).some((a) => a.allowed) && (
                 <div aria-label="actions on this object">
                   {(detail._allowed_actions ?? []).filter((a) => a.allowed).map((a) => (
                     <ActionButton action={a.action} fields={a.params} fixed={{ [a.param]: detail._id }}
