@@ -30,4 +30,6 @@ python deploy/hosted_smoke.py --base https://rebrand.coconutlabs.org --base-path
 
 What it does not do: a viewer cannot ask, run, upload or approve. Everyone shares one sign-in limit,
 because the modal.run address can be reached directly and a client address in a header could be made
-up. With signups closed there is no account to sign in to, so that limit only covers the demo door.
+up. With signups closed there is no account to sign in to, so that limit only covers the demo door. It is ten new visitors a
+minute for everyone together, so one person can keep the door shut. A sleep, a restart or a new
+deploy signs everyone out, and they come in by the door again.
