@@ -24,7 +24,7 @@ from ..config import UnsafePath, data_root, safe_child
 from ..jobs.store import JobStore
 from ..packs import list_packs
 from ..tenancy import Ctx
-from . import silver_draft, uploads
+from . import layouts, silver_draft, uploads
 
 router = APIRouter()
 CtxDep = Annotated[Ctx, Depends(auth.ctx)]
@@ -55,6 +55,13 @@ class CreateFromUpload(BaseModel):
     models: dict[str, dict[str, str]] | None = None
     silver: SilverChoice | None = None
     records: dict[str, Any] | None = None
+
+
+class ProfileBody(BaseModel):
+    """The fields a person set, for the fixed width files where my guess was wrong."""
+    model_config = ConfigDict(extra="forbid")
+
+    layouts: dict[str, list[dict[str, Any]]] = {}
 
 
 def _require_upload(org_id: str, upload_id: str) -> None:
@@ -88,6 +95,10 @@ def _entry(pack: Any) -> dict[str, Any]:
             "verification": verification.derive(pack)}
 
 
+def _fields(source: dict[str, Any]) -> list[tuple[int, int, str]]:
+    return sorted((f["start"], f["width"], f["name"]) for f in source["layout"].get("fields", []))
+
+
 def _drafted(body: CreateFromUpload, c: Ctx) -> tuple[dict[str, Any] | None, dict[str, dict[str, str]] | None]:
     """(the draft to keep, the models to write). The draft was made in the profile job, so
     this only reads what that job wrote and puts the human's choices on it."""
@@ -103,6 +114,9 @@ def _drafted(body: CreateFromUpload, c: Ctx) -> tuple[dict[str, Any] | None, dic
     if made is None:
         raise HTTPException(422, "this upload was profiled before silver drafts existed, so profile it again")
     spec = wt._normalize(c.org_id, body.spec, body.models)
+    proposed = {s["upload"]: _fields(s) for s in proposal["workspace"]["sources"]}
+    if any(proposed.get(s["upload"], _fields(s)) != _fields(s) for s in spec["sources"]):
+        raise HTTPException(422, "the fields of a file changed after this page was loaded, so open Map again")
     files = silver_draft.models(made, spec, body.silver.declined, body.silver.renames)
     return made, {**(body.models or {}), "silver": files}
 
@@ -167,7 +181,12 @@ def regenerate_silver(name: str, body: SilverChoice, c: CtxDep) -> dict[str, Any
 
 
 @router.post("/uploads/{upload_id}/profile", status_code=status.HTTP_202_ACCEPTED)
-def post_profile(upload_id: str, c: CtxDep) -> dict[str, str]:
+def post_profile(upload_id: str, c: CtxDep, body: ProfileBody | None = None) -> dict[str, str]:
     _require_upload(c.org_id, upload_id)
-    return {"id": JobStore().enqueue(c.org_id, uploads.profile_job_label(upload_id), "profile", c.principal,
-                                     {"upload_id": upload_id})}
+    params: dict[str, Any] = {"upload_id": upload_id}
+    if body and body.layouts:
+        try:
+            params["layouts"] = layouts.checked(c.org_id, upload_id, body.layouts)
+        except layouts.LayoutError as e:
+            raise HTTPException(422, str(e)) from e
+    return {"id": JobStore().enqueue(c.org_id, uploads.profile_job_label(upload_id), "profile", c.principal, params)}

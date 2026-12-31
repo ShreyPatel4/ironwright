@@ -626,7 +626,9 @@ def _sniff_fixed(lines: list[str]) -> int | None:
     return length if len(_boundaries(records, length)) >= 2 else None
 
 
-def _profile_fixed(name: str, lines: list[str], length: int, cut: bool) -> dict[str, Any]:
+def _profile_fixed(name: str, lines: list[str], length: int, cut: bool,
+                   given: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """`given`: the fields a person set, or a workspace reads this file by. Then I guess none."""
     leader = 0
     while leader < len(lines) and fixed_header_record(lines[leader], length):
         if leader >= _MAX_TRAILER:
@@ -645,9 +647,15 @@ def _profile_fixed(name: str, lines: list[str], length: int, cut: bool) -> dict[
     records = [ln for _, ln in body if len(ln) == length]
 
     header, conf, reason = False, 0.7, "Mainframe records usually carry no names, so fields are numbered."
-    fields = _boundaries(records, length)
+    def cut_into(rows: list[str]) -> list[dict[str, Any]]:
+        if given is None:
+            return _boundaries(rows, length)
+        return [{"name": f["name"], "start": f["start"], "width": f["width"], "boundary": "given", "confidence": 1.0}
+                for f in given]
+
+    fields = cut_into(records)
     if len(records) > 2:
-        below = _boundaries(records[1:], length)
+        below = cut_into(records[1:])
         first = [records[0][f["start"]:f["start"] + f["width"]] for f in below]
         rest = [[ln[f["start"]:f["start"] + f["width"]] for f in below] for ln in records[1:_SNIFF_LINES]]
         is_header, h_conf, h_reason = _is_header(first, rest)
@@ -658,6 +666,8 @@ def _profile_fixed(name: str, lines: list[str], length: int, cut: bool) -> dict[
     truncated = cut or len(data) > MAX_ROWS
     data = data[:MAX_ROWS]
     names, sources = _column_names(head_cells, header, len(fields))
+    if given is not None:
+        names = sources = [f["name"] for f in fields]
     for f, n in zip(fields, names):
         f["name"] = n
     cells = [[ln[f["start"]:f["start"] + f["width"]] for f in fields] for ln in data]
@@ -688,7 +698,8 @@ def _candidate_keys(columns: list[dict[str, Any]], rows: int, truncated: bool) -
     return sorted(found, key=lambda k: -k["confidence"])
 
 
-def _profile_file(name: str, raw: bytes, loaded: bool = False) -> tuple[dict[str, Any], dict[str, tuple[int, set[str]]]]:
+def _profile_file(name: str, raw: bytes, loaded: bool = False,
+                  given: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, tuple[int, set[str]]]]:
     cut = len(raw) > MAX_BYTES
     text, encoding, enc_conf, enc_reason = _decode(raw[:MAX_BYTES], cut)
     if cut:  # the last line is whole only by luck
@@ -696,8 +707,13 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False) -> tuple[dict[str
     # Not str.splitlines: that also breaks on form feeds and other characters
     # a mainframe record can legally hold.
     lines = [ln for ln in _LINE_END.split(text) if ln.strip()]
-    sniffed = _sniff_delimiter(text)
-    if sniffed:
+    sniffed = None if given else _sniff_delimiter(text)
+    if given:
+        length = Counter(len(ln) for ln in lines).most_common(1)[0][0] if lines else 0
+        out = _profile_fixed(name, lines, length, cut, given) if lines else None
+        fmt_conf = 1.0
+        fmt_reason = "Its fields were set by hand or by the workspace, so I did not guess them."
+    elif sniffed:
         d, share = sniffed
         out = _profile_delimited(name, text, d, cut, loaded)
         fmt_conf = round(min(0.95, share), 4)
@@ -801,10 +817,11 @@ def _join(lf: dict[str, Any], a: dict[str, Any], a_vals: tuple[int, set[str]],
 
 
 def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]],
-                  loaded: bool = False) -> dict[str, Any]:
+                  loaded: bool = False, layouts: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """The pure core: names and bytes in, a profile out. No ids, paths or clocks,
     so a golden can pin it. Bytes may be a callable, so skipped files are never read.
-    `loaded`: a workspace reads these files already, so one line of text is a row of data."""
+    `loaded`: a workspace reads these files already, so one line of text is a row of data.
+    `layouts`: {file: fields} for the fixed width files whose fields are known."""
     out: list[dict[str, Any]] = []
     values: dict[str, dict[str, tuple[int, set[str]]]] = {}
     skipped: list[str] = []
@@ -814,7 +831,7 @@ def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]],
             continue
         data = raw() if callable(raw) else raw
         try:
-            f, vals = _profile_file(name, data, loaded)
+            f, vals = _profile_file(name, data, loaded, (layouts or {}).get(name))
         except csv.Error:
             f, vals = {"name": name, "error": "A field is over the CSV parser limit, or quoting never closes."}, {}
         except UnicodeDecodeError:
@@ -824,7 +841,8 @@ def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]],
     return {"files": out, "candidate_joins": _candidate_joins(out, values), "skipped": skipped}
 
 
-def profile(org_id: str, upload_id: str, log: Callable[[str], Any]) -> dict[str, Any]:
+def profile(org_id: str, upload_id: str, log: Callable[[str], Any],
+            layouts: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """The job handler. Writes profile.json, proposal.json and workspace.yaml beside
     the upload. The raw files stay read only, and upload names cannot collide with
     these, because .json and .yaml are not allowed extensions."""
@@ -839,8 +857,9 @@ def profile(org_id: str, upload_id: str, log: Callable[[str], Any]) -> dict[str,
 
     names = [f["name"] for f in manifest["files"]]
     log(f"profiling {len(names)} files")
-    result = profile_files((n, reader(n)) for n in names)
+    result = profile_files(((n, reader(n)) for n in names), layouts=layouts)
     proposal = propose(result, upload_id)
+    proposal["layouts"] = layouts or {}  # a second edit has to carry the first one along
     # Here and not at the top of the file: the drafter reads this module's rules.
     from .silver_draft import draft, read_from_folder
     proposal["silver"] = draft(result, proposal["workspace"], read_from_folder(d))

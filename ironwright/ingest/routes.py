@@ -21,7 +21,7 @@ from .. import workspaces_tenant as wt
 from ..config import UnsafePath
 from ..jobs.store import JobStore
 from ..tenancy import Ctx, quotas
-from . import journey_routes, silver_draft, uploads
+from . import journey_routes, layouts, silver_draft, uploads
 
 router = APIRouter()
 log = logging.getLogger("ironwright.ingest")
@@ -94,6 +94,15 @@ def get_profile(upload_id: str, c: CtxDep) -> dict[str, Any]:
 @router.get("/uploads/{upload_id}/proposal")
 def get_proposal(upload_id: str, c: CtxDep) -> dict[str, Any]:
     return _read(c.org_id, upload_id, "proposal.json")
+
+
+@router.get("/uploads/{upload_id}/lines")
+def get_lines(upload_id: str, c: CtxDep, file: str = "") -> dict[str, Any]:
+    """The first records of one file as they are, to set the fields of a fixed width file by."""
+    try:
+        return layouts.sample(c.org_id, upload_id, file)
+    except (UnsafePath, FileNotFoundError) as e:
+        raise HTTPException(404, NOT_FOUND) from e
 
 
 # ---------------------------------------------------------------- source versions

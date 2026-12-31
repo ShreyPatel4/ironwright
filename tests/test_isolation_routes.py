@@ -98,6 +98,7 @@ SELF_SCOPED: dict[str, object] = {
     "/jobs/{job_id}/log": _a_job,
     "/jobs/{job_id}/cancel": _a_job,
     "/uploads/{upload_id}": _a_profiled_upload,
+    "/uploads/{upload_id}/lines": _a_profiled_upload,
     "/uploads/{upload_id}/profile": _a_profiled_upload,
     "/uploads/{upload_id}/proposal": _a_profiled_upload,
 }

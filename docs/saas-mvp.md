@@ -115,6 +115,8 @@ runs, with `verification` level L1. The demo packs keep loading through `load_pa
 - `profile` job writes `profile.json` beside the upload: per column type guess, null rate,
   distinct ratio, sample values (capped, never sent to an LLM unless fenced), candidate keys,
   candidate joins across files. Then a proposed `workspace.yaml` the user edits and approves.
+  `POST /uploads/<id>/profile {layouts: {file: fields}}` takes the fields of a fixed width file
+  from a person, and `GET /uploads/<id>/lines?file=` shows the lines to set them by.
 - The profiler is deterministic and rule based. An LLM may only narrate the proposal.
 
 ## Waves

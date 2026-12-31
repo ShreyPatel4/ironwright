@@ -695,7 +695,9 @@ def _profile_together(sources: list[dict[str, Any]]) -> tuple[dict[str, Any], li
              for s, n in zip(sources, given, strict=True)]
     out: dict[str, Any] = {"files": [], "candidate_joins": []}
     for at in range(0, len(named), MAX_FILES):  # past the profiler's cap, in groups
-        got = profile_files(((s["upload"], Path(s["upload_path"]).read_bytes) for s in named[at:at + MAX_FILES]), loaded=True)
+        group = named[at:at + MAX_FILES]
+        got = profile_files(((s["upload"], Path(s["upload_path"]).read_bytes) for s in group), loaded=True,
+                            layouts={s["upload"]: s["layout"]["fields"] for s in group if s["format"] == "fixed_width"})
         out = {k: out[k] + got[k] for k in out}
     return out, named
 
