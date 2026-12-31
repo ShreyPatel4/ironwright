@@ -117,7 +117,7 @@ def _run_tenant(ctx: JobCtx, pack: Any, params: dict[str, Any], log: Callable[[s
     try:
         report = wt.run_workspace(ctx.org_id, pack.name, mode=mode)
     except wt.DriftBlocked as e:
-        log(f"[{pack.name}] stopped by drift")
+        log(f"[{pack.name}] stopped " + ("by storage" if isinstance(e, wt.StorageError) else "by drift"))
         raise JobError(str(e)) from e
     except wt.NotApproved as e:
         log(f"[{pack.name}] stopped: a source is not read the way it was approved")

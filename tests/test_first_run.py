@@ -4,10 +4,13 @@ from __future__ import annotations
 import html
 import json
 import re
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
 
+from ironwright import story
 from ironwright.cli import main
 from ironwright.packs import list_packs, load_pack
 from ironwright.story import case_lines, pick_case
@@ -19,6 +22,7 @@ README = (ROOT / "README.md").read_text()
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.delenv("IRONWRIGHT_LLM", raising=False)
+    monkeypatch.delenv("UV", raising=False)  # `uv run pytest` sets it, and the demo then says `uv run ironwright`
 
 
 def _demo(capsys, *args: str) -> str:
@@ -57,6 +61,88 @@ def test_the_demo_shows_a_refusal_and_a_person_and_the_next_command_works(tmp_pa
     assert f"TRACE {trace[-1]}" in steps
     assert "THEN, TRACE" in steps and "outbox.enqueue" in steps, "the approval and the write are in a second trace"
     assert [p.name for p in tmp_path.iterdir()] == ["data"], "the README says it writes one folder"
+
+
+REPO = "https://github.com/ShreyPatel4/ironwright"
+GIT = {"url": REPO, "vcs_info": {"vcs": "git", "commit_id": "c" * 40}}
+
+
+def _installed(monkeypatch, origin: dict | None) -> None:
+    """What uv and pip write beside an install that did not come from a package index."""
+    class Dist:
+        def read_text(self, name):
+            assert name == "direct_url.json"
+            return json.dumps(origin) if origin else None
+
+    monkeypatch.setattr(story, "distribution", lambda name: Dist())
+
+
+def _as_uvx(monkeypatch) -> None:
+    monkeypatch.setenv("UV", "/bin/uv")
+    monkeypatch.setenv("VIRTUAL_ENV", "/some/other/project/.venv")  # active in the shell, not ours
+    monkeypatch.delenv("UV_RUN_RECURSION_DEPTH", raising=False)
+
+
+@pytest.mark.parametrize("origin, source", [
+    (GIT, f"git+{REPO}"),
+    ({**GIT, "vcs_info": {**GIT["vcs_info"], "requested_revision": "v0.1.0"}}, f"git+{REPO}@v0.1.0"),
+    ({**GIT, "url": REPO.replace("https://", "https://me:s3cret@")}, f"git+{REPO}"),
+    ({"url": "https://h.example/i.whl?token=s3cret#x", "archive_info": {}}, "https://h.example/i.whl"),
+    ({**GIT, "url": "ssh://git:s3cret@github.com/o/r"}, "git+ssh://git@github.com/o/r"),
+    ({"url": "file:///home/a%20b/ironwright", "dir_info": {}}, "file:///home/a%20b/ironwright"),
+    ({"url": "file:///home/a&b/ironwright", "dir_info": {}}, "'file:///home/a&b/ironwright'"),
+    (None, "ironwright"),
+])
+def test_after_uvx_the_command_names_where_it_came_from(origin, source, monkeypatch):
+    _installed(monkeypatch, origin)
+    _as_uvx(monkeypatch)
+    assert story.typed_as() == (f"uvx --from {source} ironwright", f"uv tool install {source}")
+
+
+def test_after_uvx_the_demo_ends_with_lines_that_paste(tmp_path, monkeypatch, capsys):
+    """uvx forgets the command, and the demo used to end with ones the shell did not know."""
+    _installed(monkeypatch, GIT)
+    _as_uvx(monkeypatch)
+    monkeypatch.setenv("IRONWRIGHT_DATA", str(tmp_path))
+    block = _demo(capsys).split("\nNext\n")[1].split("\n\n")[0].splitlines()
+    commands = [shlex.split(line) for line in block if line.startswith("    ")]
+    assert [c[:4] for c in commands[:-1]] == [["uvx", "--from", f"git+{REPO}", "ironwright"]] * 3
+    assert commands[-1] == ["uv", "tool", "install", f"git+{REPO}"]
+    main(commands[0][4:])
+    assert "TRACE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("uv, depth, active, typed", [
+    (None, None, None, "ironwright"),                # pip in an active venv, or uv tool install
+    ("/bin/uv", None, sys.prefix, "ironwright"),     # a venv that something uv started made active
+])
+def test_the_next_commands_fit_the_way_it_was_started(uv, depth, active, typed, monkeypatch):
+    for name, value in {"UV": uv, "UV_RUN_RECURSION_DEPTH": depth, "VIRTUAL_ENV": active}.items():
+        monkeypatch.setenv(name, value) if value else monkeypatch.delenv(name, raising=False)
+    assert story.typed_as() == (typed, None)
+
+
+def test_uv_run_names_its_project_from_another_folder(tmp_path, monkeypatch):
+    project = tmp_path / "my project"
+    (project / ".venv").mkdir(parents=True)
+    (project / "pyproject.toml").touch()
+    monkeypatch.setattr(sys, "prefix", str(project / ".venv"))
+    for name, value in {"UV": "/bin/uv", "UV_RUN_RECURSION_DEPTH": "1", "VIRTUAL_ENV": sys.prefix}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(project / ".venv")
+    assert story.typed_as() == ("uv run ironwright", None)
+    monkeypatch.chdir(tmp_path)
+    assert story.typed_as() == (f"uv run --project '{project}' ironwright", None)
+    (project / "pyproject.toml").unlink()  # uv run --with: an environment that belongs to no project
+    assert story.typed_as()[0].startswith("uvx --from ")
+
+
+def test_a_path_that_was_typed_is_typed_again(tmp_path, monkeypatch):
+    script = tmp_path / "ironwright"
+    script.touch()
+    monkeypatch.setattr(sys, "argv", [str(script), "demo"])
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert story.typed_as() == (str(script), None)
 
 
 @pytest.mark.parametrize("pack", sorted(set(list_packs()) - {"banking_aml"}))

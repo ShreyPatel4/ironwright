@@ -69,6 +69,15 @@ job_runtime = sa.Table(
     sa.Column("attempts", sa.Integer, nullable=False, default=0),
 )
 
+# One row for each failed job, for the operator's metric. Its own table, so a database made
+# before it existed gets it on the next start. With org_id, so an org's deletion clears it.
+job_failures = sa.Table(
+    "job_failures", metadata,
+    sa.Column("job_id", sa.String(32), primary_key=True),
+    sa.Column("org_id", sa.String(64), nullable=False),
+    sa.Column("code", sa.String(32), nullable=False),
+)
+
 job_claim_lock = sa.Table(
     "job_claim_lock", metadata,
     sa.Column("name", sa.String(16), primary_key=True),
@@ -196,7 +205,7 @@ class JobStore:
                              .where(job_runtime.c.job_id == job_id)).scalar_one_or_none()
 
     def finish(self, job_id: str, token: str, state: str, error: str | None = None,
-               result: Any = None) -> bool:
+               result: Any = None, code: str | None = None) -> bool:
         """Only the current owner can finish. A zombie's late result goes nowhere."""
         with self.engine.begin() as c:
             hit = c.execute(job_runtime.update()
@@ -207,7 +216,16 @@ class JobStore:
                 return False
             c.execute(jobs.update().where(jobs.c.id == job_id)
                       .values(state=state, finished_at=_now(), error=error))
+            if state == "failed":
+                self._note_failure(c, job_id, code or "internal")
         return True
+
+    @staticmethod
+    def _note_failure(c: sa.Connection, job_id: str, code: str) -> None:
+        # From the jobs row: an org that was just deleted has none, and gets nothing back.
+        c.execute(job_failures.insert().from_select(
+            ["job_id", "org_id", "code"],
+            sa.select(jobs.c.id, jobs.c.org_id, sa.literal(code)).where(jobs.c.id == job_id)))
 
     def cancel(self, org_id: str, job_id: str) -> str | None:
         """Queued jobs cancel now. Running ones get the flag their handler polls. An org's
@@ -248,6 +266,7 @@ class JobStore:
                 elif attempts >= MAX_ATTEMPTS:
                     c.execute(row.values(state="failed", finished_at=_now(),
                                          error=f"the worker died {attempts} times running this job"))
+                    self._note_failure(c, job_id, "worker_died")
                 else:
                     c.execute(row.values(state="queued", started_at=None))
                     requeued.append(job_id)

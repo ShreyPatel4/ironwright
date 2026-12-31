@@ -329,11 +329,15 @@ def migrate(pack: Pack, tracer: Tracer, run_id: str | None = None,
             with tracer.span(f"transform.{layer}"):
                 con = lake.connect()
                 for name, sql in pack.models(layer):
-                    with tracer.span("model.run", model=f"{layer}.{name}") as sp:
-                        data = con.sql(sql).to_arrow_table()
-                        sp.set(rows=data.num_rows)
-                    res = lake.write_wap(f"{layer}.{name}", data, quality.get(f"{layer}.{name}", []),
-                                         run_id, "overwrite", tracer)
+                    try:
+                        with tracer.span("model.run", model=f"{layer}.{name}") as sp:
+                            data = con.sql(sql).to_arrow_table()
+                            sp.set(rows=data.num_rows)
+                        res = lake.write_wap(f"{layer}.{name}", data, quality.get(f"{layer}.{name}", []),
+                                             run_id, "overwrite", tracer)
+                    except Exception as e:
+                        e.in_model = True  # type: ignore[attr-defined]  # read by jobs/failures.py
+                        raise
                     report["writes"].append(res.to_dict())
                     if res.published:
                         _expose(con, layer, name, data)

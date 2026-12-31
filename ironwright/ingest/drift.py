@@ -55,6 +55,7 @@ class Observation:
     rows_read: int = 0                     # what bronze would hold
     cells: dict[str, list[str]] = field(default_factory=dict)
     present: list[str] = field(default_factory=list)
+    io: bool = False                       # the disk did not give the bytes, so the file is not to blame
     past_layout: int = 0                   # fixed width: the last byte in use, at least the layout's end
     error: str | None = None
 
@@ -100,7 +101,7 @@ def observe(src: dict[str, Any]) -> Observation:
         text = _upload_text(src)
         out = _observe_fixed(src, text) if src["format"] == "fixed_width" else _observe_csv(src, text)
     except IngestError as e:
-        return Observation(error=str(e))
+        return Observation(error=str(e), io=isinstance(e.__cause__, OSError))
     if not out.rows_read:
         return Observation(error=f"source {src['name']}: the file has no data rows")
     return out
@@ -228,7 +229,7 @@ def diff(src: dict[str, Any], new: Observation, base: Observation | None, *, ver
          against: int | None, loaded_before: bool) -> dict[str, Any]:
     """The report for `new`, against the accepted spec and the file before it."""
     if new.error:
-        items = [_item("unreadable", "block", new.error)]
+        items = [_item("unreadable", "block", new.error, **({"io": True} if new.io else {}))]
     else:
         items = (_missing(src, new, base, loaded_before) + _new_columns(src, new, base)
                  + _type_changes(src, new, base) + _uniqueness(src, new, base) + _swing(new, base))

@@ -37,7 +37,7 @@ text{font:14px "Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace
 def record() -> list[tuple[float, str]]:
     """(seconds since the start, line) for one real run."""
     with tempfile.TemporaryDirectory() as empty:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("IRONWRIGHT_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("IRONWRIGHT_", "UV"))}
         env |= {"PYTHONUNBUFFERED": "1", "PYTHONPATH": str(ROOT)}
         start = time.monotonic()
         with subprocess.Popen([sys.executable, "-m", "ironwright.cli", "demo"], cwd=empty, env=env, text=True,
