@@ -11,9 +11,10 @@ from ironwright.tracing import Tracer
 
 
 def alone(pack):
-    """The actions some agent of this pack is permitted and that wait for nobody."""
-    agents = {uc["agent"] for uc in pack.usecases["usecases"].values()}
+    """The actions some agent is permitted, one of this pack's or any other, and that wait for nobody."""
     permits = [r for r in pack.policies["rules"] if r["effect"] == "permit"]
+    agents = {uc["agent"] for uc in pack.usecases["usecases"].values()} | {
+        r["principal"] for r in permits if r["principal"].startswith("agent:")}
     return {name for name, a in pack.ontology["actions"].items() if not a.get("requires_approval")
             and any(fnmatch(ag, r["principal"]) and fnmatch(f"action:{name}", r["action"])
                     for ag in agents for r in permits)}

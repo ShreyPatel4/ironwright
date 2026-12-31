@@ -16,6 +16,7 @@ from . import uploads
 from .profiler import _LINE_END, _MAX_TRAILER, _MIN_FIXED_SHARE, _decode
 
 SAMPLE_LINES = 8
+MAX_FIELDS = 400  # drafting slows down faster than the columns grow, and a copybook stays under this
 _READ = 1024 ** 2  # enough to know the record length, and small enough for a request
 
 
@@ -46,6 +47,11 @@ def _records(org_id: str, upload_id: str, name: str) -> tuple[list[str], int]:
     return [ln for ln in lines if not fixed_header_record(ln, length) and not fixed_trailer_record(ln, length)], length
 
 
+def cuttable(org_id: str, upload_id: str, name: str) -> bool:
+    """Could a person cut this file by position? A name like SMITH,J makes one look like a CSV."""
+    return _records(org_id, upload_id, name)[1] > 1
+
+
 def sample(org_id: str, upload_id: str, name: str) -> dict[str, Any]:
     lines, length = _records(org_id, upload_id, name)
     return {"file": name, "length": length, "lines": lines[:SAMPLE_LINES]}
@@ -61,6 +67,8 @@ def checked(org_id: str, upload_id: str, layouts: Any) -> dict[str, list[dict[st
     for name, fields in layouts.items():
         if name not in known:
             raise LayoutError("layouts: names a file this upload does not have")
+        if isinstance(fields, list) and len(fields) > MAX_FIELDS:
+            raise LayoutError(f"{name}: at most {MAX_FIELDS} fields")
         try:
             wt._fixed_layout({"fields": fields}, [], name)
         except wt.WorkspaceError as e:

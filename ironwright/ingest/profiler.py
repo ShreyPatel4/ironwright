@@ -675,7 +675,8 @@ def _profile_fixed(name: str, lines: list[str], length: int, cut: bool,
             "header_reason": reason, "rows": len(data), "truncated": truncated, "leader_rows": leader,
             "trailer_rows": trailer, "trailer_by_name": named, "declared_rows": declared,
             "bad_rows": {"count": len(bad), "lines": bad[:_MAX_BAD_LINES]},
-            "_cells": cells, "_names": names, "_sources": sources}
+            "_cells": cells, "_names": names, "_sources": sources,
+            "_left_out": [[ln[f["start"]:f["start"] + f["width"]] for f in fields] for _, ln in body if len(ln) != length]}
 
 
 # ------------------------------------------------------------------- files
@@ -709,7 +710,10 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False,
     lines = [ln for ln in _LINE_END.split(text) if ln.strip()]
     sniffed = None if given else _sniff_delimiter(text)
     if given:
-        length = Counter(len(ln) for ln in lines).most_common(1)[0][0] if lines else 0
+        length, hits = Counter(len(ln) for ln in lines).most_common(1)[0] if lines else (0, 0)
+        if hits < _MIN_FIXED_SHARE * len(lines):  # no usual length: blanks trimmed at the end, and the run reads those
+            length = max(map(len, lines))
+            lines = [ln.ljust(length) for ln in lines]
         out = _profile_fixed(name, lines, length, cut, given) if lines else None
         fmt_conf = 1.0
         fmt_reason = "Its fields were set by hand or by the workspace, so I did not guess them."
@@ -733,6 +737,7 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False,
     if "error" in out:
         return {"name": name, "error": out["error"]}, {}
     cells, names, sources = out.pop("_cells"), out.pop("_names"), out.pop("_sources")
+    left_out = out.pop("_left_out", [])  # lines of another length: not profiled, and the run still loads them
     columns, values = [], {}
     better = _readable_names(names, sources)
     for i, (n, s) in enumerate(zip(names, sources)):
@@ -744,7 +749,15 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False,
     out["layout"]["encoding"] = encoding
     return ({"name": name, "source": snake(fold(name.rsplit(".", 1)[0]), "source"), "format_confidence": fmt_conf, "format_reason": fmt_reason, "encoding_confidence": enc_conf,
              "encoding_reason": enc_reason, **out, "columns": columns,
-             "candidate_keys": _candidate_keys(columns, out["rows"], out["truncated"])}, values)
+             "candidate_keys": [k for k in _candidate_keys(columns, out["rows"], out["truncated"])
+                                if not left_out or _holds(k["column"], names, cells, left_out)]}, values)
+
+
+def _holds(column: str, names: list[str], cells: list[list[str]], left_out: list[list[str]]) -> bool:
+    """Is this key still one with the rows the profile left out? Silver keeps one row per key."""
+    i = names.index(column)
+    seen = [r[i].strip() for r in cells + left_out]
+    return len(set(seen)) == len(seen)
 
 
 # ------------------------------------------------------------------- joins
@@ -860,6 +873,11 @@ def profile(org_id: str, upload_id: str, log: Callable[[str], Any],
     result = profile_files(((n, reader(n)) for n in names), layouts=layouts)
     proposal = propose(result, upload_id)
     proposal["layouts"] = layouts or {}  # a second edit has to carry the first one along
+    from .layouts import cuttable
+    # A .csv I could split is what it says it is. A .dat or a .txt can hold a comma by chance.
+    proposal["by_position"] = [f["name"] for f in result["files"] if "error" not in f
+                               and (f["format"] == "fixed_width" or len(f["columns"]) == 1 or not f["name"].lower().endswith((".csv", ".tsv")))
+                               and cuttable(org_id, upload_id, f["name"])]
     # Here and not at the top of the file: the drafter reads this module's rules.
     from .silver_draft import draft, read_from_folder
     proposal["silver"] = draft(result, proposal["workspace"], read_from_folder(d))

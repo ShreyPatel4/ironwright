@@ -333,7 +333,14 @@ def _choose_key(con: duckdb.DuckDBPyConnection, name: str, profile_file: dict[st
     for column in [c["name"] for c in spec["columns"] if c.get("key") and c["name"] in usable]:
         return column, 0.7, f"The spec marks {column} as the key."
     for k in profile_file.get("candidate_keys") or []:
-        if k["column"] in usable:
+        if k["column"] not in usable:
+            continue
+        # The profile leaves out lines of another length and rows past its cap, and silver keeps
+        # one row per key. So a column is a key here only if it is one in every row bronze has.
+        q = _quote(k["column"])
+        filled, distinct = con.execute(f"select count(v), count(distinct v) from (select nullif(trim({q}::varchar), '') as v "
+                                       f"from bronze_{name})").fetchone()
+        if filled == distinct:
             return k["column"], k["confidence"], f"The profile found {k['column']} unique and never empty."
     if candidates:
         return None, 0.0, (f"I found no key. {candidates[0]} reads like one, but its values repeat too often, "

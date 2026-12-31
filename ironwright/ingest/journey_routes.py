@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import auth, verification
 from .. import workspaces_tenant as wt
 from ..config import UnsafePath, data_root, safe_child
+from ..jobs.routes import MAX_PARAMS_BYTES
 from ..jobs.store import JobStore
 from ..packs import list_packs
 from ..tenancy import Ctx
@@ -116,7 +117,7 @@ def _drafted(body: CreateFromUpload, c: Ctx) -> tuple[dict[str, Any] | None, dic
     spec = wt._normalize(c.org_id, body.spec, body.models)
     proposed = {s["upload"]: _fields(s) for s in proposal["workspace"]["sources"]}
     if any(proposed.get(s["upload"], _fields(s)) != _fields(s) for s in spec["sources"]):
-        raise HTTPException(422, "the fields of a file changed after this page was loaded, so open Map again")
+        raise HTTPException(422, "these are not the fields I profiled the files with. Open Map again, or set the fields in the profile step first")
     files = silver_draft.models(made, spec, body.silver.declined, body.silver.renames)
     return made, {**(body.models or {}), "silver": files}
 
@@ -189,4 +190,6 @@ def post_profile(upload_id: str, c: CtxDep, body: ProfileBody | None = None) -> 
             params["layouts"] = layouts.checked(c.org_id, upload_id, body.layouts)
         except layouts.LayoutError as e:
             raise HTTPException(422, str(e)) from e
+        if len(json.dumps(params)) > MAX_PARAMS_BYTES:  # the same cap as POST /jobs
+            raise HTTPException(422, "params are too large")
     return {"id": JobStore().enqueue(c.org_id, uploads.profile_job_label(upload_id), "profile", c.principal, params)}

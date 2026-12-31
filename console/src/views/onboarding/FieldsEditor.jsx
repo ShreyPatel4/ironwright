@@ -10,7 +10,8 @@ import { JobState, Loading, useJob } from "./shared.jsx";
 const RULER = 10;
 // A tab or a control character is one position in the record and has no fixed width on screen.
 const shown = (text) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, "·");
-const cut = (line, f) => line.slice(f.start, f.start + f.width);
+// By character and not by UTF-16 unit, as the server cuts.
+const cut = (line, f) => Array.from(line).slice(f.start, f.start + f.width).join("");
 const whole = (n) => Number.isInteger(n);
 
 export function fieldProblems(fields, length) {

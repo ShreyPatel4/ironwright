@@ -99,6 +99,9 @@ def get_proposal(upload_id: str, c: CtxDep) -> dict[str, Any]:
 @router.get("/uploads/{upload_id}/lines")
 def get_lines(upload_id: str, c: CtxDep, file: str = "") -> dict[str, Any]:
     """The first records of one file as they are, to set the fields of a fixed width file by."""
+    journey_routes._require_upload(c.org_id, upload_id)
+    if not file:
+        raise HTTPException(422, "file: say which file of the upload")
     try:
         return layouts.sample(c.org_id, upload_id, file)
     except (UnsafePath, FileNotFoundError) as e:

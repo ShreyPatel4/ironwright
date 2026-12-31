@@ -6,9 +6,11 @@ digit date begins. Until the fields could be set, such a file could only be load
 from __future__ import annotations
 
 import pytest
-from test_silver_journey import bearer, client, created, owner, path, silver_rows, start, work  # noqa: F401
+from test_silver_journey import SLUG, bearer, client, created, owner, path, silver_rows, start, work  # noqa: F401
 
 from ironwright.ingest.profiler import profile_files
+from ironwright.jobs.store import JobStore
+from ironwright.jobs.worker import Worker
 
 NAME = "LEDGER.dat"
 ROWS = [("A001", "ANNBYRNE", "NE", "0000120050", "20260131"), ("A002", "BOBCHAN ", "SW", "0000099900", "20260201"),
@@ -98,6 +100,7 @@ def bad(**change) -> list[dict]:
     ({NAME: bad(start="0")}, "whole number"),
     ({NAME: bad(note="x")}, "unknown key"),
     ({NAME: [*FIELDS[:4], {"name": "open_date", "start": 24, "width": 9}]}, "32 characters"),
+    ({NAME: [{"name": f"f{i}", "start": i, "width": 1} for i in range(401)]}, "at most 400"),
     ({"nobody.dat": FIELDS}, "does not have"),
     ({"ragged.dat": FIELDS}, "do not share one length"),
 ])
@@ -105,15 +108,16 @@ def test_fields_that_cannot_be_used_are_refused_by_the_route_and_by_the_job(clie
     up = put(client, owner, (NAME, RECORDS), ("ragged.dat", "a\nbb\nccc\ndddd\n"))
     r = client.post(f"/uploads/{up}/profile", headers=bearer(owner), json={"layouts": layouts})
     assert r.status_code == 422 and says in r.json()["detail"], r.text
+    assert client.get(f"/uploads/{up}/proposal", headers=bearer(owner)).status_code == 404
     # POST /jobs takes params from anybody who may start a job, so the job asks again
-    from ironwright.jobs.store import JobStore
-    from ironwright.jobs.worker import Worker
-    r = client.post("/jobs", headers=bearer(owner), json={"kind": "profile", "workspace": f"upload-{up}",
+    other = put(client, owner, (NAME, RECORDS))
+    created(client, owner, other, profiled(client, owner, other))
+    r = client.post("/jobs", headers=bearer(owner), json={"kind": "profile", "workspace": SLUG,
                                                          "params": {"upload_id": up, "layouts": layouts}})
-    if r.status_code == 200:
-        Worker(JobStore()).run_once(r.json()["id"])
-        got = JobStore().get(owner["org_id"], r.json()["id"])
-        assert got["state"] == "failed" and says in got["error"]
+    assert r.status_code == 200, r.text
+    Worker(JobStore()).run_once(r.json()["id"])
+    got = JobStore().get(owner["org_id"], r.json()["id"])
+    assert got["state"] == "failed" and says in got["error"]
     assert client.get(f"/uploads/{up}/proposal", headers=bearer(owner)).status_code == 404
 
 
@@ -124,7 +128,7 @@ def test_a_page_loaded_before_the_fields_changed_cannot_create(client, owner):
     profiled(client, owner, up, {NAME: FIELDS})
     r = client.post("/workspaces", headers=bearer(owner), json={"from_upload": up, "slug": "acme-claims", "spec": old["workspace"],
                                                               "silver": {"declined": [], "renames": {}}})
-    assert r.status_code == 422 and "open Map again" in r.json()["detail"]
+    assert r.status_code == 422 and "Open Map again" in r.json()["detail"]
 
 
 def test_the_lines_are_the_records_as_they_are(client, owner):
@@ -132,7 +136,8 @@ def test_the_lines_are_the_records_as_they_are(client, owner):
     got = client.get(f"/uploads/{up}/lines", params={"file": NAME}, headers=bearer(owner)).json()
     assert got == {"file": NAME, "length": 32, "lines": RECORDS.splitlines()}
     assert client.get(f"/uploads/{up}/lines", params={"file": "ragged.dat"}, headers=bearer(owner)).json()["length"] == 0
-    for name in ("", "nobody.dat", "manifest.json", "../manifest.json"):
+    assert client.get(f"/uploads/{up}/lines", headers=bearer(owner)).status_code == 422
+    for name in ("nobody.dat", "manifest.json", "../manifest.json"):
         assert client.get(f"/uploads/{up}/lines", params={"file": name}, headers=bearer(owner)).status_code == 404
 
 
@@ -141,3 +146,40 @@ def test_a_row_of_names_is_still_seen_and_the_set_names_win():
     f = profile_files([(NAME, text.encode())], layouts={NAME: FIELDS})["files"][0]
     assert f["layout"]["header"] is True and f["rows"] == 4
     assert [c["name"] for c in f["columns"]] == [x["name"] for x in FIELDS]
+
+
+def test_a_file_with_its_blanks_trimmed_loses_no_row_to_a_later_draft(client, owner):
+    """Lines of the usual length alone made `holder` look unique, and silver kept one row per holder."""
+    rows = [(500, "BOBBY"), (500, "CLARA"), (700, "DAVID"), (700, "ELLEN"), (100, "ANN"), (200, "ANN"), (300, "ANN"),
+            (10, "JO"), (20, "JO"), (30, "CATHERINE"), (40, "CATHERINE")]
+    up = put(client, owner, ("PAY.dat", "".join(f"{c:06d}{n}\n" for c, n in rows)))
+    fields = [{"name": "cents", "start": 0, "width": 6}, {"name": "holder", "start": 6, "width": 10}]
+    spec = {"kind": "workspace", "version": 1, "title": "t", "quality": [], "reconcile": [], "sources": [
+        {"name": "pay", "upload": f"{up}/PAY.dat", "format": "fixed_width", "layout": {"fields": fields},
+         "columns": [{"name": "cents", "type": "bigint"}, {"name": "holder", "type": "string"}]}]}
+    r = client.post("/workspaces", headers=bearer(owner), json={"from_upload": up, "slug": SLUG, "spec": spec})
+    assert r.status_code == 201, r.text
+    start(client, owner, "silver_draft")
+    r = client.post(path(), headers=bearer(owner), json={"declined": [], "renames": {}})
+    assert r.status_code == 200, r.text
+    start(client, owner, "run")
+    assert silver_rows(owner, "select count(*), sum(cents) from silver_pay") == [(11, sum(c for c, _ in rows))]
+
+
+def test_a_key_has_to_hold_in_every_row_and_not_only_in_the_profiled_ones(client, owner):
+    """One short line in ten is left out of the profile, and it repeats a value of another line."""
+    rows = [f"{n:<6}{v:04d}" for n, v in [("ANN", 1), ("BOB", 1), ("CAT", 2), ("DAN", 2), ("EVE", 3), ("FAY", 3),
+                                         ("GUS", 4), ("HAL", 4), ("IDA", 5), ("JON", 5)]]
+    rows.insert(5, "ANN   77")
+    up = put(client, owner, (NAME, "".join(r + "\n" for r in rows)))
+    cut = [{"name": "who", "start": 0, "width": 6}, {"name": "amount", "start": 6, "width": 4}]
+    source = profiled(client, owner, up, {NAME: cut})["silver"]["sources"][0]
+    assert source["rows_out"] == 11, source["key_reason"]
+
+
+def test_a_file_with_a_comma_in_each_line_can_be_cut_too(client, owner):
+    text = "SMITH,J 0100\nJONES,K 0200\nBAKER,L 0300\nADAMS,M 0400\n"
+    up = put(client, owner, (NAME, text), ("notes.csv", "id,name\n10,anna\n20,bert\n30,carl\n"))
+    proposal = profiled(client, owner, up)
+    assert proposal["workspace"]["sources"][0]["format"] == "csv"
+    assert proposal["by_position"] == [NAME]
