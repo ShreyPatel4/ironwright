@@ -5,9 +5,16 @@ Everything printed here comes from the reports the run just wrote. Nothing is ty
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import shutil
+import sys
 import textwrap
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .packs import Pack
 
@@ -126,15 +133,63 @@ def case_lines(run: dict[str, Any]) -> list[str]:
     return out
 
 
+# ---------------- what to type next ----------------
+def _installed_from() -> str | None:
+    """Where this copy came from, in the form uv takes. None means a package index."""
+    try:
+        origin = json.loads(distribution("ironwright").read_text("direct_url.json") or "null")
+    except PackageNotFoundError:
+        return None
+    if not origin:
+        return None
+    at = urlsplit(origin["url"])  # a token in the address stays off the screen: no password, no query
+    user, _, host = at.netloc.rpartition("@")
+    keep = user.split(":")[0] + "@" if user and at.scheme == "ssh" else ""
+    url = f"{at.scheme}://{keep}{host}{at.path}"
+    vcs = origin.get("vcs_info")
+    if not vcs:
+        return url
+    asked = vcs.get("requested_revision")
+    return f"{vcs['vcs']}+{url}" + (f"@{asked}" if asked else "")
+
+
+def typed_as() -> tuple[str, str | None]:
+    """(what to type for `ironwright` in this shell, how to install it for good if it is not).
+
+    uvx and `uv run` put the command on PATH for one run only. After it the shell does not
+    know `ironwright`, so a bare `ironwright list` ends in "command not found"."""
+    if "UV" not in os.environ:  # uv sets this for whatever it starts
+        ran = Path(sys.argv[0])
+        if ran.name == "ironwright" and ran.is_file() and not shutil.which("ironwright"):
+            return shlex.quote(str(ran)), None  # typed as a path, in a venv that is not active
+        return "ironwright", None
+    ours, active = Path(sys.prefix).resolve(), os.environ.get("VIRTUAL_ENV")
+    if active and Path(active).resolve() == ours:
+        project = ours.parent
+        if "UV_RUN_RECURSION_DEPTH" not in os.environ:
+            return "ironwright", None
+        if (project / "pyproject.toml").is_file():
+            here = Path.cwd().resolve()
+            where = "" if project in (here, *here.parents) else f"--project {shlex.quote(str(project))} "
+            return f"uv run {where}ironwright", None
+    origin = shlex.quote(_installed_from() or "ironwright")
+    return f"uvx --from {origin} ironwright", f"uv tool install {origin}"
+
+
 def closing(pack: Pack) -> list[str]:
     run = pick_case(_runs(pack))
     other = "retail" if pack.name != "retail" else "banking_aml"
-    steps = [("ironwright list", "all the companies"), (f"ironwright demo --pack {other}", "another one")]
+    typed, keep = typed_as()
+    steps = [("list", "all the companies"), (f"demo --pack {other}", "another one")]
     if run:
-        steps.insert(0, (f"ironwright trace --pack {pack.name} --id {run['trace_id']}", "this case, step by step"))
+        steps.insert(0, (f"trace --pack {pack.name} --id {run['trace_id']}", "this case, step by step"))
     wide = max(len(command) for command, _ in steps)
-    return ["", *(case_lines(run) if run else ["No cases came up in this run."]), "", "Next",
-            *(f"  {command:<{wide}}  {what}" for command, what in steps), "",
+    if keep:  # too long for one line each, and a wrapped command does not paste
+        after = [line for command, what in steps for line in (f"  {what}", f"    {typed} {command}")]
+        after += ["  to type only \"ironwright\" from now on", f"    {keep}"]
+    else:
+        after = [f"  {typed} {command:<{wide}}  {what}" for command, what in steps]
+    return ["", *(case_lines(run) if run else ["No cases came up in this run."]), "", "Next", *after, "",
             "The company is made up, and no model was called: rules decide." if _offline(pack)
             else "The company is made up. Rules decide, and the model only wrote the explanation.",
             f"The files are in {pack.paths.root}. Delete that folder to clean up."]

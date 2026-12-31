@@ -18,8 +18,8 @@ uvx --from git+https://github.com/ShreyPatel4/ironwright ironwright demo
 
 In a clean container with 4 cores and nothing but uv and git, that took 33 seconds, downloads included. It writes
 one folder, `data/`, where you run it, and about 700 MB of packages in uv's cache (`uv cache clean` empties it).
-`uvx` does not keep the command. For the ones the demo suggests next, install it first:
-`uv tool install git+https://github.com/ShreyPatel4/ironwright`.
+`uvx` does not keep the command, so the demo ends with the full lines to paste next. To type only `ironwright`
+from then on: `uv tool install git+https://github.com/ShreyPatel4/ironwright`.
 
 Nothing to install at all: [click through a recorded run](https://www.coconutlabs.org/projects/ironwright/demo)
 in your browser.
