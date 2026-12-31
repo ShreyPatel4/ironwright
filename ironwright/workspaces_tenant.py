@@ -88,6 +88,14 @@ class DriftBlocked(WorkspaceError):
     """The latest version cannot run until the spec or the file changes."""
 
 
+class FileUnreadable(DriftBlocked):
+    """The latest version cannot run because its file does not read at all."""
+
+
+class StorageError(DriftBlocked):
+    """The latest version cannot run because the disk did not give us its file."""
+
+
 class NotApproved(WorkspaceError):
     """A source is read in a way nobody approved its live model for."""
 
@@ -263,7 +271,7 @@ def _upload_path(org_id: str, ref: Any, where: str) -> Path:
     except UnsafePath as e:
         raise missing from e
     if path.is_symlink() or not path.is_file():
-        raise missing
+        raise StorageError(str(missing))
     return path
 
 
@@ -1000,7 +1008,7 @@ def _gate_drift(org_id: str, d: Path, pack: Pack) -> None:
     """Judge every latest version against the spec as it stands now, then load what is
     left of a warned file. read_upload refuses a declared column the file does not have,
     and a warning has to mean the run goes on."""
-    blocked = []
+    blocked, why = [], DriftBlocked
     for src in pack.spec["sources"]:
         source = src["name"]
         # The spec, not the record: a record keeps the narrower shape its last run loaded under.
@@ -1012,11 +1020,17 @@ def _gate_drift(org_id: str, d: Path, pack: Pack) -> None:
             _save_version(d, source, latest)
         if latest["drift"]["blocking"]:
             blocked.append(drift.blocking_message(latest["drift"]))
+            for i in latest["drift"]["items"]:
+                if i["kind"] == "unreadable" and why is not StorageError:
+                    why = StorageError if i.get("io") else FileUnreadable
             continue
         gone = {i["column"] for i in latest["drift"]["items"] if i["kind"] == "missing_column"}
         src["columns"] = [c for c in src["columns"] if c["name"] not in gone]
     if blocked:
-        raise DriftBlocked(" ".join(blocked))
+        if why is StorageError:
+            raise why("I could not read a file from storage. That is not your spec and not your file. Run it again, "
+                      "and tell whoever runs this server if it stays.")
+        raise why(" ".join(blocked))
 
 
 def _next_run_id(d: Path, pack: Pack) -> str:

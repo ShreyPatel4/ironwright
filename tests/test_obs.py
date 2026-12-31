@@ -12,23 +12,30 @@ A scan of output that never held the secret proves nothing.
 """
 from __future__ import annotations
 
+import errno
 import http.server
 import json
+import os
+import re
 import shutil
+import sqlite3
 import threading
 from pathlib import Path
 
+import duckdb
 import pytest
 import yaml
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from ironwright import config
+from ironwright import config, durable
 from ironwright import workspaces_tenant as wt
 from ironwright.api import harden
-from ironwright.jobs import handlers
-from ironwright.jobs.store import JobStore
+from ironwright.jobs import failures, handlers
+from ironwright.jobs.store import JobStore, job_failures
 from ironwright.jobs.worker import Worker
+from ironwright.lake import Lakehouse
+from ironwright.legacy import IngestError
 from ironwright.packs import load_pack
 from ironwright.platform_api import create_platform_app
 from ironwright.tenancy import DEV_ORG_ID, quotas, usage
@@ -284,7 +291,144 @@ def test_a_failed_job_logs_the_type_while_the_org_keeps_the_message(client, hand
     captured = capsys.readouterr()
     assert CELL_CANARY not in captured.out + captured.err
     done = next(x for x in log_lines_from(captured.out) if x["event"] == "job.finished")
-    assert done["error_type"] == "ValueError" and done["state"] == "failed"
+    assert done["error_type"] == "ValueError" and done["state"] == "failed" and done["error_code"] == "internal"
+
+
+def _failed(c, capsys, session: dict, slug: str, kind: str = "run", params: dict | None = None) -> dict:
+    """Run one job that has to fail, and give back the line an operator sees."""
+    r = c.post("/jobs", headers=bearer(session), json={"kind": kind, "workspace": slug, "params": params or {}})
+    assert r.status_code < 300, r.text
+    capsys.readouterr()
+    run_worker(r.json()["id"])
+    out = capsys.readouterr().out
+    assert CELL_CANARY not in out
+    done = next(x for x in log_lines_from(out) if x["event"] == "job.finished")
+    assert done["state"] == "failed", done
+    assert value(scrape(c), f'ironwright_jobs_failed{{kind="{kind}",code="{done["error_code"]}"}}') >= 1
+    return done
+
+
+def test_an_operator_tells_drift_from_a_bad_file_from_bad_sql(client, capsys):
+    """Each of these used to log state=failed, and JobError for most of them. Real runs, nothing stubbed."""
+    a = signup(client)
+    slug = tenant_workspace(a["org_id"], planted_cell=CELL_CANARY)
+    root = config.tenants_root() / a["org_id"] / "workspaces" / slug
+    claims = config.uploads_root(a["org_id"]) / "fixture" / "claims.csv"
+    model = sorted((root / "models" / "silver").glob("*.sql"))[0]
+    sql, data = model.read_text(), claims.read_bytes()
+
+    assert b"Claim ID," in data
+    claims.write_bytes(data.replace(b"Claim ID", b"Renamed", 1))
+    assert _failed(client, capsys, a, slug)["error_code"] == "parse_failed", "never loaded, so nothing to drift from"
+    claims.write_bytes(data)
+
+    model.write_text("select no_such_column from bronze_claims")
+    assert _failed(client, capsys, a, slug)["error_code"] == "model_failed"
+    model.write_text(sql)
+
+    claims.write_bytes(data + b"\xff\xfe\n")
+    assert _failed(client, capsys, a, slug)["error_code"] == "parse_failed"
+    claims.write_bytes(data)
+
+    assert _failed(client, capsys, a, slug, "profile", {"upload_id": "0" * 32})["error_code"] == "refused"
+
+    claims.write_bytes(data.replace(b"Claim ID", b"Renamed", 1))
+    drifted = _failed(client, capsys, a, slug)
+    assert drifted["error_code"] == "drift_blocked" and drifted["error_type"] == "JobError"
+
+
+def test_a_disk_that_fails_is_never_the_orgs_fault(client, capsys, monkeypatch):
+    a = signup(client)
+    slug = tenant_workspace(a["org_id"])
+    root = config.tenants_root() / a["org_id"] / "workspaces" / slug
+    claims = config.uploads_root(a["org_id"]) / "fixture" / "claims.csv"
+    model = sorted((root / "models" / "silver").glob("*.sql"))[0]
+    real = os.open
+    for broken in (claims, root / "workspace.yaml", model):
+        def eio(path, *args, _broken=broken, **kw):
+            if Path(os.fspath(path)) == _broken:
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *args, **kw)
+
+        with monkeypatch.context() as m:
+            m.setattr(os, "open", eio)
+            assert _failed(client, capsys, a, slug)["error_code"] == "storage_failed", broken.name
+    claims.unlink()
+    assert _failed(client, capsys, a, slug)["error_code"] == "storage_failed", "the spec had it, and it is gone"
+
+
+@pytest.mark.parametrize("sql", [
+    "select * from read_csv('/etc/passwd')", "select interval 1 day as d", "select 1 as a, 2 as a", "select null as n"])
+def test_a_model_that_gives_no_table_is_the_models_fault(client, capsys, sql):
+    a = signup(client)
+    slug = tenant_workspace(a["org_id"])
+    models = config.tenants_root() / a["org_id"] / "workspaces" / slug / "models" / "silver"
+    sorted(models.glob("*.sql"))[0].write_text(sql)
+    assert _failed(client, capsys, a, slug)["error_code"] == "model_failed"
+
+
+def test_a_catalog_that_is_down_during_a_model_is_ours(client, capsys, monkeypatch):
+    """The catalog is written inside the same step as the model. Hosted, it is Postgres."""
+    a = signup(client)
+    slug = tenant_workspace(a["org_id"])
+    real = Lakehouse.write_wap
+
+    def locked(self, table, *args, **kw):
+        if table.startswith("bronze."):
+            return real(self, table, *args, **kw)
+        with sqlite3.connect(self.pack.paths.lake / "catalog.db", isolation_level=None) as con:
+            con.execute("begin immediate")
+            try:
+                return real(self, table, *args, **kw)
+            finally:
+                con.execute("rollback")
+
+    monkeypatch.setattr(Lakehouse, "write_wap", locked)
+    done = _failed(client, capsys, a, slug)
+    assert (done["error_code"], done["error_type"]) == ("internal", "OperationalError")
+
+
+@pytest.mark.parametrize("error, code", [
+    (durable.Tampered("x"), "internal"), (wt.NotApproved("x"), "needs_approval"), (wt.WorkspaceError("x"), "bad_spec"), (IngestError("x"), "parse_failed"),
+    (duckdb.ConversionException("x"), "model_failed"), (duckdb.OutOfMemoryException("x"), "internal"),
+    (OSError("x"), "storage_failed"), (durable.Unavailable("x"), "storage_failed"),
+    (handlers.JobError("x"), "refused"), (KeyError("x"), "internal"),
+])
+def test_every_known_failure_has_its_code(error, code):
+    assert failures.code_of(error) == code
+
+
+def test_the_code_looks_behind_the_error_that_was_raised():
+    def raised(outer, cause):
+        outer.__cause__ = cause
+        return failures.code_of(outer)
+
+    assert raised(handlers.JobError("x"), wt.NotApproved("x")) == "needs_approval"
+    assert raised(handlers.JobError("no such upload"), FileNotFoundError("x")) == "refused"
+    assert raised(IngestError("cannot be read"), PermissionError("x")) == "storage_failed"
+    assert raised(IngestError("not utf-8"), UnicodeDecodeError("utf-8", b"", 0, 1, "x")) == "parse_failed"
+
+
+def test_a_job_that_kills_its_workers_is_counted_as_that(client):
+    a = signup(client)
+    store = JobStore()
+    job_id = store.enqueue(a["org_id"], "ws", "tick", "user:x", {})
+    for _ in range(3):
+        assert store.claim("dies", job_id=job_id)
+        store.requeue_stale(-1)
+    assert store.get(a["org_id"], job_id)["state"] == "failed"
+    assert value(scrape(client), 'ironwright_jobs_failed{kind="tick",code="worker_died"}') == 1
+
+
+def test_a_failure_from_before_the_codes_still_counts(client):
+    a = signup(client)
+    store = JobStore()
+    job_id = store.enqueue(a["org_id"], "ws", "tick", "user:x", {})
+    token = store.claim("w", job_id=job_id)["token"]
+    assert store.finish(job_id, token, "failed", error="x", code="refused")
+    with store.engine.begin() as con:
+        con.execute(job_failures.delete())
+    assert value(scrape(client), 'ironwright_jobs_failed{kind="tick",code="unknown"}') == 1
 
 
 def test_a_failed_runs_exception_message_stays_on_the_orgs_disk(client, collector, monkeypatch, capsys):
@@ -647,7 +791,7 @@ def test_job_lines_carry_the_ids_from_start_to_finish(client, handler, capsys):
         assert line["org_id"] == a["org_id"] and line["user_id"] == a["user_id"] and line["kind"] == "tick"
     assert lines["job.finished"]["state"] == "succeeded"
     assert lines["job.finished"]["duration_ms"] >= 0
-    assert lines["job.finished"]["error_type"] is None
+    assert lines["job.finished"]["error_type"] is None and lines["job.finished"]["error_code"] is None
 
 
 def test_a_recovered_job_is_logged(client, capsys):
@@ -688,3 +832,5 @@ def test_the_operations_page_covers_what_it_promises():
                    "job.finished", "/jobs/{id}/log"):
         assert needle in doc
     assert "—" not in doc, "house style: never an em dash"
+    assert dict(re.findall(r"^\| `((?!error_code)\w+)` \| (.+?) \| .+ \|$", doc.split("### Why a job failed")[1].split("\n## ")[0],
+                           re.M)) == failures.CODES, "the page and the code list say the same"

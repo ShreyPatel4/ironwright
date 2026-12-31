@@ -21,7 +21,7 @@ from typing import Any
 from .. import durable, otel_export
 from ..config import private_dir, setting
 from ..obs.logging import emit
-from . import handlers
+from . import failures, handlers
 from .store import JobStore, _now, log_file, worker_cap
 
 CANCEL_POLL_SECONDS = 0.5  # a handler may poll in a tight loop; the database need not see it
@@ -96,7 +96,7 @@ class Worker:
         beater = threading.Thread(target=beat, daemon=True, name=f"beat-{job_id[:8]}")
         beater.start()
         state, error, result = "succeeded", None, None
-        error_type = None
+        error_type = code = None
         started = time.perf_counter()
         emit("job.started", **_job_fields(got))
         try:
@@ -115,18 +115,19 @@ class Worker:
                     log("cancelled")
                 except Exception as e:  # noqa: BLE001  any handler failure is the job's, not the worker's
                     state, error = "failed", f"{type(e).__name__}: {e}"[:2000]
-                    error_type = type(e).__name__
+                    error_type, code = type(e).__name__, failures.code_of(e)
                     log(f"failed: {error}")
                 durable.after_job(got["org_id"], got["kind"], state)
         except Exception as e:  # noqa: BLE001  the log could not be opened, or the org could not be hydrated
             state, error = "failed", f"{type(e).__name__}: {e}"[:2000]
-            error_type = type(e).__name__
+            error_type, code = type(e).__name__, failures.code_of(e)
         finally:
             done.set()
             beater.join(5)
-        owned = self.store.finish(job_id, token, state, error=error, result=result)
-        # The org reads the message through /jobs/{id}. This line gets the type.
-        emit("job.finished", **_job_fields(got), state=state, error_type=error_type, owned=owned,
+        owned = self.store.finish(job_id, token, state, error=error, result=result, code=code)
+        # The org reads the message through /jobs/{id}. This line gets the type and the code.
+        emit("job.finished", **_job_fields(got), state=state, error_type=error_type,
+             error_code=code, owned=owned,
              duration_ms=round((time.perf_counter() - started) * 1000, 2))
         if owned:
             self._export_trace(got)

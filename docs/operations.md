@@ -37,7 +37,7 @@ parse as JSON.
 | `request` | API | `request_id`, `org_id`, `user_id`, `method`, `route`, `status`, `duration_ms` |
 | `request.crashed` | API | `request_id`, `org_id`, `user_id`, `route`, `error_type`, `stack` |
 | `job.started` | worker | `job_id`, `org_id`, `user_id`, `workspace`, `kind` |
-| `job.finished` | worker | the same, plus `state`, `error_type`, `owned`, `duration_ms` |
+| `job.finished` | worker | the same, plus `state`, `error_type`, `error_code`, `owned`, `duration_ms` |
 | `job.requeued` | worker | `job_id`. A worker died and this job went back on the queue |
 | `worker.loop_failed`, `worker.heartbeat_failed` | worker | `error_type`, `stack` |
 | `trace.export_failed` | worker | `job_id`, `org_id`, `error_type` |
@@ -49,6 +49,24 @@ user reports a bad request, ask for that header and search for it. A 500 shows t
 `/healthz`, `/readyz` and successful scrapes write no lines. A refused scrape does.
 
 `owned: false` on `job.finished` means this worker lost the job to a requeue, so its result was thrown away.
+
+### Why a job failed
+
+`error_code` is one word from this list. A job that did not fail has none.
+
+| `error_code` | What happened | Whose move |
+|---|---|---|
+| `drift_blocked` | a new version of a file does not fit the spec, so the run stopped before it loaded anything | the org: a corrected file, or an updated spec |
+| `needs_approval` | a source is read another way than its live model was approved for | the org: an admin decides the card on the Run board |
+| `bad_spec` | the workspace's spec, draft or a model's SQL is not one I accept, so nothing ran | the org |
+| `parse_failed` | an uploaded file could not be read the way the spec says, or lacks a column it declares | the org: the file, or its format in the spec. Ours if it is many orgs at once |
+| `model_failed` | SQL did not run, or gave a table I cannot store | the org if it is one org. Ours if it is many |
+| `refused` | the job asked for something that is not there or not allowed | nobody, unless it repeats |
+| `storage_failed` | a disk or the object store did not answer | ours |
+| `worker_died` | the worker died on every attempt | ours: memory first |
+| `internal` | anything else. Read `error_type` | ours |
+
+A run whose checks did not all pass is not a failed job. It ends as `succeeded`, and the org sees the checks.
 
 ## Metrics
 
@@ -69,6 +87,7 @@ scrape_configs:
 | `ironwright_request_seconds_total{route}` | counter | this API process |
 | `ironwright_quota_refusals_total{org_id,route}` | counter | this API process. The sign-in limit does not count here |
 | `ironwright_jobs{kind,state}` | gauge | `jobs` table |
+| `ironwright_jobs_failed{kind,code}` | gauge | `jobs` table. `code` is the list above, or `unknown` for a job that failed before I kept codes |
 | `ironwright_job_duration_seconds_count`, `_sum{kind,state}` | summary | `jobs` table, from claim to finish |
 | `ironwright_queue_depth` | gauge | `jobs` table |
 | `ironwright_queue_oldest_age_seconds` | gauge | `jobs` table |
@@ -85,7 +104,7 @@ Three things to know when you read these:
 
 `ironwright_jobs{state="failed"}` only grows unless rows are removed, so `increase()` on it works
 as a failure count even though it is a gauge. A reaper-failed job is in this count with no
-`job.finished` line, because the worker that held it is dead.
+`job.finished` line, because the worker that held it is dead. `ironwright_jobs_failed` has it as `worker_died`.
 
 ## What to alert on
 
@@ -98,7 +117,7 @@ once you have a few weeks of your own numbers.
 | 5xx rate: `rate(ironwright_requests_total{status=~"5.."}[5m])` over all requests | above 2% for 10 minutes | `request.crashed` lines, group by `route` and `error_type` |
 | `ironwright_queue_oldest_age_seconds` | above 300 for 10 minutes | is the worker up, then one org's job holding the per-org slot |
 | `ironwright_queue_depth` | above 50 for 15 minutes | `IRONWRIGHT_WORKERS` against what is queued |
-| `increase(ironwright_jobs{state="failed"}[1h])` | above 5, or over 25% of finished runs | `job.finished` lines, group by `error_type` |
+| `increase(ironwright_jobs{state="failed"}[1h])` | above 5, or over 25% of finished runs | `ironwright_jobs_failed` by `code`, then the `job.finished` lines |
 | `job.requeued` lines | more than 3 in 1 hour | worker memory and restarts |
 | `increase(ironwright_llm_tokens_total{source="platform"}[1d])` | one org above 80% of its plan | whether that org should move plans or add its own key |
 | `increase(ironwright_quota_refusals_total[1h])` | above 20 for one org | not an outage, but that team is stuck. Tell them |
@@ -132,11 +151,11 @@ the same trace id. Only `run` jobs export.
 ## Debugging a failed job
 
 1. Start from the job id, or find it: `event = job.finished AND state = failed AND org_id = <org>`.
-2. Read `error_type` and `kind`. A `kind` of `run` with `ValueError` is usually the tenant's data or
-   mapping. `OperationalError` or `OSError` is usually ours.
+2. Read `error_code`. The table under [Why a job failed](#why-a-job-failed) says whose move it is. With
+   `internal`, `error_type` is all the log has. `OperationalError` is usually ours.
 3. Open the trace with the job id as the trace id. The first span with error status is the stage that
    failed. Its sibling counts (`rows`, `checks`, `failed`) tell you how far it got.
-4. Check whether others are failing the same way: group `job.finished` by `error_type` over the last
+4. Check whether others are failing the same way: group `job.finished` by `error_code` over the last
    hour. One org means their data. Many orgs means the stack, so check `/readyz` and
    `ironwright_metrics_database_up`.
 5. Need the message? It is the tenant's data, so ask the tenant. An org member sees it in the console,
