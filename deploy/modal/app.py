@@ -3,7 +3,7 @@
     modal deploy deploy/modal/app.py     # from the repo root
     modal app stop ironwright-demo       # turn it off
 
-What it is: the same image as every other host, with the four demo packs baked in and the
+What it is: the same image as every other host, with the five demo packs baked in and the
 demo door open. A visitor gets a viewer seat. Signups are closed. There is no database, no
 bucket and no stored secret: the container's own disk is thrown away when it sleeps, and the
 key that signs sessions is made when it wakes. So nothing a visitor does outlives the visit,
