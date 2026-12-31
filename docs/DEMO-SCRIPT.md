@@ -22,7 +22,8 @@ Setup, once: `uv sync --all-extras && uv run ironwright run --pack all`
         caught each one."
 - 0:55  The agent trace. "The agent answers why is this item underperforming
         using only governed ontology calls. The model never picks an action;
-        anything irreversible stops for a human."
+        paying a claim or closing an alert stops for a human, and what the
+        agent may do alone is a written list with a reason for each."
 - 1:15  The audit log. "Every action lands in a hash-chained audit log. On
         the public site your browser recomputes all 59 digests; rewrite one
         row and the chain catches it one link later."
