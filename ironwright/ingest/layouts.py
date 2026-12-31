@@ -6,14 +6,13 @@ profile, the proposal and the silver draft are then made from them as from a gue
 """
 from __future__ import annotations
 
-from collections import Counter
 from typing import Any
 
 from .. import workspaces_tenant as wt
 from ..config import FILE_NAME, safe_child
 from ..legacy import fixed_header_record, fixed_trailer_record
 from . import uploads
-from .profiler import _LINE_END, _MAX_TRAILER, _MIN_FIXED_SHARE, _decode
+from .profiler import _LINE_END, _decode, record_length
 
 SAMPLE_LINES = 8
 MAX_FIELDS = 400  # drafting slows down faster than the columns grow, and a copybook stays under this
@@ -36,13 +35,8 @@ def _records(org_id: str, upload_id: str, name: str) -> tuple[list[str], int]:
     if cut:
         text = text[:text.rfind("\n") + 1]
     lines = [ln for ln in _LINE_END.split(text) if ln.strip()]
-    length, hits = Counter(map(len, lines)).most_common(1)[0] if lines else (0, 0)
-    start, end = 0, len(lines)  # a header or a trailer record may be shorter than the rest
-    while start < min(_MAX_TRAILER, end) and len(lines[start]) != length:
-        start += 1
-    while end > max(start, len(lines) - _MAX_TRAILER) and len(lines[end - 1]) != length:
-        end -= 1
-    if hits < 2 or hits / (end - start) < _MIN_FIXED_SHARE:
+    length = record_length(lines)
+    if length is None:
         return [], 0
     return [ln for ln in lines if not fixed_header_record(ln, length) and not fixed_trailer_record(ln, length)], length
 

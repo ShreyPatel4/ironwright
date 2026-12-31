@@ -183,3 +183,33 @@ def test_a_file_with_a_comma_in_each_line_can_be_cut_too(client, owner):
     proposal = profiled(client, owner, up)
     assert proposal["workspace"]["sources"][0]["format"] == "csv"
     assert proposal["by_position"] == [NAME]
+
+
+def test_a_title_and_a_closing_note_are_still_no_records(client, owner):
+    up = put(client, owner, (NAME, "LEDGER EXTRACT MARCH\n" + RECORDS + "4 RECORDS WRITTEN\n"))
+    proposal = profiled(client, owner, up, {NAME: FIELDS})
+    assert proposal["records"]["ledger"] == {"skip_header": 1, "skip_footer": 1}
+
+
+def test_one_long_line_costs_no_more_than_its_length():
+    """Padding every line to the longest made this small file nine gigabytes of text."""
+    import tracemalloc
+    text = "".join("x" * (4 + n % 7) + "\n" for n in range(9000)) + "y" * 1_000_000 + "\n"
+    tracemalloc.start()
+    f = profile_files([(NAME, text.encode())], loaded=True, layouts={NAME: FIELDS[:2]})["files"][0]
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert f["rows"] >= 9000 and peak < 100 * 1024 ** 2
+
+
+@pytest.mark.parametrize("name, lines, layouts", [
+    ("LEDGER.csv", ["who,amount", *(f"{w},{i}" for i, w in enumerate("ann bob cat dan eve".split())),
+                    "ann,77,x", *(f"{w},{i}" for i, w in enumerate("fay gus hal ida jon".split()))], None),
+    (NAME, ["ANN   0001", "BOB   0001", "CAT   0002", "DAN   0002", "EVE   0003", "      77", "FAY   0003", "GUS   0004",
+            "HAL   0004", "IDA   0005", "JON   0005"],
+     {NAME: [{"name": "who", "start": 0, "width": 6}, {"name": "amount", "start": 6, "width": 4}]}),
+])
+def test_a_record_left_out_of_the_profile_can_still_disprove_a_key(client, owner, name, lines, layouts):
+    up = put(client, owner, (name, "\n".join(lines) + "\n"))
+    source = profiled(client, owner, up, layouts)["silver"]["sources"][0]
+    assert source["rows_out"] == 11, source["key_reason"]

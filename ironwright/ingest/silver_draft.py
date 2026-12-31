@@ -316,7 +316,7 @@ def _named_for_source(column: str, source: str) -> bool:
 
 
 def _choose_key(con: duckdb.DuckDBPyConnection, name: str, profile_file: dict[str, Any], spec: dict[str, Any],
-                plan: list[dict[str, Any]], cleaned: dict[str, str]) -> tuple[str | None, float, str]:
+                plan: list[dict[str, Any]], cleaned: dict[str, str], real: str | None) -> tuple[str | None, float, str]:
     """A name that says it is this table's key comes first. Duplicates hide a real key from
     the profile, which is the whole reason this exists, while a note column can be unique
     by luck. So the name only has to show that most of its values differ. After that, what
@@ -335,12 +335,12 @@ def _choose_key(con: duckdb.DuckDBPyConnection, name: str, profile_file: dict[st
     for k in profile_file.get("candidate_keys") or []:
         if k["column"] not in usable:
             continue
-        # The profile leaves out lines of another length and rows past its cap, and silver keeps
-        # one row per key. So a column is a key here only if it is one in every row bronze has.
+        # The profile leaves out records of another shape and rows past its cap, and silver keeps
+        # one row per key. So it has to be one in every row silver will read. `real` drops a trailer.
         q = _quote(k["column"])
-        filled, distinct = con.execute(f"select count(v), count(distinct v) from (select nullif(trim({q}::varchar), '') as v "
-                                       f"from bronze_{name})").fetchone()
-        if filled == distinct:
+        total, distinct = con.execute(f"select count(*), count(distinct nullif(trim({q}::varchar), '')) from bronze_{name} "
+                                      f"where {real or 'true'}").fetchone()
+        if total == distinct:
             return k["column"], k["confidence"], f"The profile found {k['column']} unique and never empty."
     if candidates:
         return None, 0.0, (f"I found no key. {candidates[0]} reads like one, but its values repeat too often, "
@@ -440,7 +440,8 @@ def _draft_source(name: str, f: dict[str, Any], spec: dict[str, Any], table: pa.
             plan.append(one)
             decisions += more
         cleaned = {p["name"]: _cleaned_text(_quote(p["name"]), p, set()) for p in plan}
-        key, key_confidence, key_reason = _choose_key(con, name, f, spec, plan, cleaned)
+        trailer = _find_trailer(con, name, f, table)
+        key, key_confidence, key_reason = _choose_key(con, name, f, spec, plan, cleaned, _trailer_filter({"trailer": trailer}))
         for p in plan:
             if p["cast"] is not None:
                 confidence = (profiled.get(p["name"]) or {}).get("confidence", 0.8)
@@ -448,7 +449,6 @@ def _draft_source(name: str, f: dict[str, Any], spec: dict[str, Any], table: pa.
         marked = next((c["name"] for c in spec["columns"] if c.get("key")), None)
         source = {"name": name, "file": file_name, "key": key, "key_reason": key_reason, "marked": marked, "columns": plan,
                   "rows_in": rows, "decisions": decisions}
-        trailer = _find_trailer(con, name, f, table)
         if trailer:
             source["trailer"] = trailer
             hits = _count(con, f"select count(*) from bronze_{name} where not ({_trailer_filter(source)})")
