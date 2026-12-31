@@ -202,6 +202,18 @@ def test_one_long_line_costs_no_more_than_its_length():
     assert f["rows"] >= 9000 and peak < 100 * 1024 ** 2
 
 
+def test_short_records_in_a_wide_csv_cost_no_more_than_their_length():
+    import tracemalloc
+    wide = "\n".join(",".join("1" * 5000) for _ in range(40))
+    # as many short records as fit without one width being more common than the wide one
+    short = "\n".join(",".join("2" * n) for n in range(2, 150) for _ in range(30))
+    tracemalloc.start()
+    f = profile_files([("wide.csv", f"{wide}\n{short}\n{wide}\n".encode())])["files"][0]
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert f["bad_rows"]["count"] == 148 * 30 and peak < 100 * 1024 ** 2
+
+
 @pytest.mark.parametrize("name, lines, layouts", [
     ("LEDGER.csv", ["who,amount", *(f"{w},{i}" for i, w in enumerate("ann bob cat dan eve".split())),
                     "ann,77,x", *(f"{w},{i}" for i, w in enumerate("fay gus hal ida jon".split()))], None),

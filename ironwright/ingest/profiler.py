@@ -558,7 +558,7 @@ def _profile_delimited(name: str, text: str, delimiter: str, cut: bool, loaded: 
             "header_reason": reason, "rows": len(good), "truncated": truncated, "leader_rows": leader, "trailer_rows": trailer,
             "trailer_by_name": named, "declared_rows": says, "bad_rows": {"count": len(bad), "lines": bad[:_MAX_BAD_LINES]},
             "_cells": good, "_names": names, "_sources": sources,
-            "_left_out": [(c + [""] * width)[:width] for _, c in body if len(c) != width]}
+            "_left_out": [c for _, c in body if len(c) != width]}
 
 
 # ------------------------------------------------------------- fixed width
@@ -771,7 +771,7 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False,
 def _holds(column: str, names: list[str], cells: list[list[str]], left_out: list[list[str]]) -> bool:
     """Is this key still one with the rows the profile left out? Silver keeps one row per key."""
     i = names.index(column)
-    seen = [r[i].strip() for r in cells + left_out]
+    seen = [r[i].strip() if i < len(r) else "" for r in cells + left_out]  # a short record is not padded: it can be wide
     return "" not in seen and len(set(seen)) == len(seen)
 
 
