@@ -95,6 +95,7 @@ stateDiagram-v2
 
 - Rules diagnose; the model only narrates. This keeps decisions testable and cheap.
 - Nothing irreversible happens before `interrupt()`. State is checkpointed in SQLite, so the human can approve hours later.
+- What an agent may do without a person is a short list. Each such action says why in the pack's `ontology.yaml`, under `unattended`, and a test refuses one that does not. Paying a claim is not on it. Rushing a shipment is, up to the $500 the policy allows.
 - Sensitive fields (`dob`, `holder_name`) are masked unless the principal has `read_sensitive:<Type>`.
 - Every node, tool call, function, warehouse query and action is a span. The resume is a new trace linked to the original, which is how it looks in real OTel backends.
 
