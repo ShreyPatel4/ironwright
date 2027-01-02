@@ -94,6 +94,7 @@ def _source(f: dict[str, Any], i: int, upload_id: str, used: set[str]) -> tuple[
         layout["fields"] = [{"name": x["name"], "start": x["start"], "width": x["width"]} for x in fields]
         how = sorted({x["boundary"] for x in fields})
         decisions.append(_decision(f"{at}.layout.fields", len(fields), min(x["confidence"] for x in fields),
+                                   "You set these fields." if how == ["given"] else
                                    f"Boundaries come from column alignment, by these signals: {', '.join(how)}. "
                                    "Two abutting text fields read as one, so check the widths against a copybook."))
     else:

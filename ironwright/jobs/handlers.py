@@ -17,7 +17,7 @@ from typing import Any
 from .. import auth, verification
 from .. import workspaces_tenant as wt
 from ..config import UnsafePath
-from ..ingest import profiler
+from ..ingest import layouts, profiler
 from ..packs import list_packs, load_pack
 from ..tenancy import DEV_ORG_ID, quotas
 from ..tenancy import service as tenancy
@@ -189,7 +189,9 @@ def profile(ctx: JobCtx, workspace: str, params: dict[str, Any], log: Callable[[
         raise JobError("profile needs params.upload_id")
     ctx.check_cancel()
     try:
-        return profiler.profile(ctx.org_id, upload_id, log)
+        return profiler.profile(ctx.org_id, upload_id, log, layouts.checked(ctx.org_id, upload_id, params.get("layouts") or {}))
+    except layouts.LayoutError as e:
+        raise JobError(str(e)) from e
     except (UnsafePath, FileNotFoundError) as e:
         raise JobError("no such upload") from e
 

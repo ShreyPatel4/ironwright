@@ -120,7 +120,7 @@ actions:
       payload: {claim: "claim_keys.fnol", amount: params.amount}
   assign_adjuster:
     description: Assign the claim to an adjuster.
-    unattended: It picks who works on the claim. A manager can assign it again.
+    unattended: It picks who works on the claim. No money moves, and the adjuster decides.
     params:
       claim_id: {type: Claim}
       adjuster_id: {type: Adjuster}

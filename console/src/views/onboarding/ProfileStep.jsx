@@ -56,7 +56,14 @@ export default function ProfileStep({ journey, advance }) {
 
   async function start() {
     setBusy(true); setErr(null);
-    try { setStartedId((await api.startProfile(upload.id)).id); }
+    try {
+      // Fields a person set earlier stay set. Before the first profile there is no proposal.
+      const layouts = await api.uploadProposal(upload.id).then((p) => p.layouts ?? {}, (e) => {
+        if (e.status === 404) return {};
+        throw e;
+      });
+      setStartedId((await api.startProfile(upload.id, layouts)).id);
+    }
     catch (e) { setErr(e); }
     setBusy(false);
   }

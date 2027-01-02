@@ -771,3 +771,42 @@ def test_a_returning_customer_who_signs_up_is_told_to_sign_in(browser, stack):
     expect()(page.get_by_text("If this email already has an account, sign in with its password.")).to_be_visible()
     expect()(page.get_by_role("button", name="Enter the console")).to_be_visible()
     assert cookie_session.token_of(page.context) is None
+
+
+def test_map_sets_the_fields_of_a_fixed_width_file(browser, stack, tmp_path):
+    """Two fields that touch read as one, and Map had no way to say where the second begins."""
+    ledger = tmp_path / "LEDGER.dat"
+    rows = [("A001", "0000120050", "20260131"), ("A002", "0000099900", "20260201"),
+            ("A003", "0000450000", "20260215"), ("A004", "0001200075", "20260228")]
+    ledger.write_text("".join("".join(r) + "\n" for r in rows))
+    page = new_page(browser, stack)
+    sign_up(page, stack)
+    upload(page, [*JOIN_FILES, ledger])
+    to_map(page)
+    page.get_by_label("rename customers.customer_id").fill("customer_no")
+    page.get_by_role("button", name="Set the fields by position").click()
+    editor = page.get_by_role("group", name="fields of ledger")
+    expect()(editor.get_by_label("lines of the file")).to_contain_text("A001000012005020260131")
+    while editor.get_by_label("remove field 2").count():
+        editor.get_by_label("remove field 2").click()
+    editor.get_by_label("field 1 first position").fill("1")
+    editor.get_by_label("field 1 length").fill("22")
+    editor.get_by_label("split field 1").click()
+    editor.get_by_label("split field 2").click()
+    for i, (name, start, width) in enumerate([("account", 1, 4), ("cents", 5, 10), ("open_date", 15, 9)], 1):
+        editor.get_by_label(f"field {i} name").fill(name)
+        editor.get_by_label(f"field {i} first position").fill(str(start))
+        editor.get_by_label(f"field {i} length").fill(str(width))
+    expect()(editor.get_by_text("open_date ends after the line does. A line has 22 characters.")).to_be_visible()
+    expect()(editor.get_by_role("button", name="Use these fields")).to_be_disabled()
+    editor.get_by_label("field 3 length").fill("8")
+    expect()(editor.get_by_test_id("field-3-values")).to_have_text("20260131, 20260201, 20260215")
+    editor.get_by_role("button", name="Use these fields").click()
+    expect()(page.get_by_label("rename ledger.open_date")).to_have_value("open_date", timeout=SLOW)
+    expect()(page.get_by_label("type ledger.open_date")).to_have_value("date")
+    expect()(editor).to_have_count(0)
+    # what was already chosen for another file is still there
+    expect()(page.get_by_label("rename customers.customer_id")).to_have_value("customer_no")
+    page.get_by_label("workspace name").fill("acme-ledger")
+    page.get_by_role("button", name="Create the workspace").click()
+    expect()(page.get_by_role("heading", name="Run")).to_be_visible()
