@@ -28,6 +28,8 @@ agent checkpoints are SQLite, the LLM is offline. Nothing to pay for.
 | Postgres ontology store | Neon free tier | if you outgrow DuckDB |
 | CI | GitHub Actions | `.github/workflows/ci.yml` runs every eval on every push |
 
+A read-only demo of the hosted server runs on Modal, on its own: `deploy/modal/`.
+
 ## Stage 3: coconutlabs.org
 
 ```mermaid

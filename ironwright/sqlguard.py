@@ -14,8 +14,12 @@ import uuid
 
 import duckdb
 
+from .config import setting
+
 MAX_ROWS = 500
-MEMORY_LIMIT = "1GB"
+MEMORY_LIMIT = setting("SQL_MEMORY", "1GB")
+if not re.fullmatch(r"[1-9]\d*(MB|GB)", MEMORY_LIMIT):  # it goes into a statement, so only this shape
+    raise ValueError("IRONWRIGHT_SQL_MEMORY: write a size like 256MB or 1GB")
 THREADS = 2
 TIMEOUT_SECONDS = 10
 # At most this many SQL requests running for one org, per API process. Each can

@@ -142,6 +142,7 @@ that is not in this table.
 | `AWS_REGION` | `us-east-1` | Object store region. |
 | `IRONWRIGHT_L1_MAX_FILE_BYTES` | see `connectors.py` | Largest local file accepted. |
 | `IRONWRIGHT_L1_MAX_FILES` | see `connectors.py` | Most local files accepted. |
+| `IRONWRIGHT_SQL_MEMORY` | `1GB` | Memory one query of the Explorer or a board tile may use. The silver draft and the bridge's gate run under it too, so a server that takes large files needs the default. An org runs three at once, so a small server needs less: three times this, and the 400 MB of the idle server, has to fit. |
 
 The warehouse layout on object storage is fixed by contract 2:
 
