@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../api.js";
 import { Err } from "../../components.jsx";
+import FieldsEditor from "./FieldsEditor.jsx";
 import { canAdmin, Loading, Panel } from "./shared.jsx";
 
 /* The proposed workspace.yaml, as a form, beside the silver draft. Contract 3 needs each
@@ -104,11 +105,12 @@ function SkipRecords({ source, proposed, skips, locked, onChange }) {
   );
 }
 
-function SourceForm({ source, proposed, skips, locked, onChange, onSkips }) {
+function SourceForm({ source, proposed, skips, locked, onChange, onSkips, fields }) {
+  const editing = fields.open === source.upload;
   const set = (i, patch) => onChange(source.columns.map((c, j) => (j === i ? { ...c, ...patch } : c)));
   const options = (c) => [...new Set([...TYPES, ...(c.near ? [c.near.type] : []), c.type])];
   return (
-    <Panel>
+    <Panel style={editing ? { gridColumn: "1 / -1" } : undefined}>
       <b className="mono">{source.name}</b>
       <span className="note"> from {source.upload.split("/").at(-1)}</span>
       <div className="scroll" style={{ marginTop: 10 }}>
@@ -139,6 +141,15 @@ function SourceForm({ source, proposed, skips, locked, onChange, onSkips }) {
       </div>
       {source.columns.map((c) => <NearNote column={c} key={c.source} />)}
       <SkipRecords locked={locked} onChange={onSkips} proposed={proposed} skips={skips} source={source.name} />
+      {!locked && !editing && fields.can.includes(source.upload.split("/").at(-1)) && (
+        <button className="btn ghost" disabled={!!fields.open} onClick={() => fields.setOpen(source.upload)} style={{ marginTop: 10 }} type="button">
+          Set the fields by position
+        </button>
+      )}
+      {!locked && editing && (
+        <FieldsEditor layouts={fields.layouts} onClose={() => fields.setOpen(null)} source={source}
+                      onSaved={() => { fields.setOpen(null); fields.onSaved(source.upload); }} upload={fields.upload} />
+      )}
     </Panel>
   );
 }
@@ -186,6 +197,7 @@ export default function MapStep({ journey, advance }) {
   const [kept, setKept] = useState(null);
   const [rewritten, setRewritten] = useState(false);
   const [skips, setSkips] = useState({});
+  const [open, setOpen] = useState(null);  // one editor at a time: each save carries the other files' saved fields
   const [name, setName] = useState("");
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -206,6 +218,21 @@ export default function MapStep({ journey, advance }) {
       .then((saved) => { setKept(saved); setSilver(saved.draft); setDeclined(new Set(saved.declined)); })
       .catch((e) => { if (e.status !== 404) setErr(e); });
   }, [workspace?.name]);
+
+  // One file was read again. What you already chose for the others stays.
+  async function reread(changed) {
+    try {
+      const p = await api.uploadProposal(upload.id);
+      const ids = new Set((p.silver?.sources ?? []).flatMap((s) => (s.decisions ?? []).map((d) => d.id)));
+      const fresh = toDraft(p);
+      const same = new Set(fresh.filter((s) => s.upload !== changed).map((s) => s.name));
+      setProposal(p); setSilver(p.silver ?? null);
+      // From what is on screen now, because you can go on typing while this loads.
+      setDraft((now) => fresh.map((s) => (s.upload === changed ? s : now.find((x) => x.upload === s.upload) ?? s)));
+      setDeclined((now) => new Set([...now].filter((id) => ids.has(id))));
+      setSkips((now) => Object.fromEntries(fresh.map((s) => [s.name, same.has(s.name) ? now[s.name] ?? {} : p.records?.[s.name] ?? {}])));
+    } catch (e) { setErr(e); }
+  }
 
   function toggle(id) {
     setRewritten(false);
@@ -256,6 +283,7 @@ export default function MapStep({ journey, advance }) {
           {draft.map((s, i) => (
             <div key={s.name} style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))" }}>
               <SourceForm locked={locked} source={s} proposed={proposal.records?.[s.name]}
+                          fields={{ upload, can: proposal.by_position ?? [], layouts: proposal.layouts ?? {}, onSaved: reread, open, setOpen }}
                           skips={skips[s.name] ?? {}}
                           onSkips={(next) => setSkips({ ...skips, [s.name]: next })}
                           onChange={(columns) => setDraft(draft.map((x, j) => (j === i ? { ...x, columns } : x)))} />

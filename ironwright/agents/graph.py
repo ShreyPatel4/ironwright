@@ -260,7 +260,8 @@ def run_usecase(pack: Pack, usecase: str, tracer: Tracer, limit: int | None = No
             rv = uc.get("review", {})
             env = {"diagnosis": st["diagnosis"], "proposal": st["proposal"], "target": st["target"]}
             ok = bool(evaluate(rv.get("approve_when", "True"), env))
-            decision = {"approved": ok, "by": rv.get("reviewer", "user:sim.reviewer"),
+            by = rv.get("reviewers", {}).get(st["proposal"]["action"], rv.get("reviewer", "user:sim.reviewer"))
+            decision = {"approved": ok, "by": by,
                         "note": "approved by simulated reviewer rule" if ok else "rejected by simulated reviewer rule"}
             with tracer.span("agent.resume", usecase=usecase, thread_id=thread) as sp2:
                 sp2.link(first_trace, "resume after human review, same thread_id")

@@ -20,7 +20,7 @@ const GATE_DETAIL = {
 // without a header takes its names by position.
 function readingRows({ was, now }) {
   const flat = (r) => Object.fromEntries(Object.entries(r ?? {}).flatMap(([k, v]) => {
-    if (k === "fields") return v.map((f) => [`column ${f.name}`, `from ${f.start}, ${f.width} wide`]);
+    if (k === "fields") return v.map((f) => [`column ${f.name}`, `from ${f.start + 1}, ${f.width} wide`]);
     if (k === "names") return v.map((n, i) => [`column ${n}`, `position ${i + 1}`]);
     return [[k, k === "delimiter" ? JSON.stringify(v) : String(v)]];
   }));

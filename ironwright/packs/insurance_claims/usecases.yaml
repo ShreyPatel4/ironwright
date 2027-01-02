@@ -47,7 +47,7 @@ usecases:
         explain: >
           A covered {evidence.claim.summary.peril} loss of ${evidence.claim.summary.est_amount}
           {('inside catastrophe ' + str(evidence.cat.summary.cat_code)) if evidence.cat.summary.in_cat else 'outside any catastrophe'},
-          in the policy period, with no fraud indicators. Paying ${evidence.claim.summary.net_amount} after the deductible now.
+          in the policy period, with no fraud indicators. ${evidence.claim.summary.net_amount} is due after the deductible.
           Reported {evidence.claim.summary.reports} time(s).
         cite: [claim, coverage, cat, fraud]
         action:
@@ -66,6 +66,7 @@ usecases:
           args: {claim_id: target.claim_id, adjuster_id: evidence.adjuster.summary.adjuster_id}
     review:
       reviewer: user:siu.manager.west
+      reviewers: {fast_track_payment: user:claims.manager.intake}
       approve_when: "diagnosis.confidence >= 0.8"
     narrative:
       audience: a claims manager

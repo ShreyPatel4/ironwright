@@ -100,10 +100,12 @@ functions:
 
 actions:
   fast_track_payment:
-    description: Pay a simple covered claim now. Written to the payments system.
+    description: Pay a simple covered claim. Written to the payments system. Needs a claims manager.
     params:
       claim_id: {type: Claim}
       amount: {type: float, min: 0, max: 50000}
+    requires_approval: true
+    approver_roles: [claims_manager]
     preconditions:
       - {when: "claim.status == 'OPEN'", message: claim must be open}
     edits:
@@ -118,6 +120,7 @@ actions:
       payload: {claim: "claim_keys.fnol", amount: params.amount}
   assign_adjuster:
     description: Assign the claim to an adjuster.
+    unattended: It picks who works on the claim. No money moves, and the adjuster decides.
     params:
       claim_id: {type: Claim}
       adjuster_id: {type: Adjuster}
@@ -130,6 +133,7 @@ actions:
       payload: {claim: "claim_keys.fnol", adjuster: "adjuster_keys.roster"}
   route_coverage_review:
     description: Send a coverage question to a human with the evidence.
+    unattended: It only asks a person to look.
     params:
       claim_id: {type: Claim}
       reason: {type: str}

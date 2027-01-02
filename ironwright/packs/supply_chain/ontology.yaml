@@ -113,6 +113,7 @@ functions:
 actions:
   expedite_shipment:
     description: Upgrade the service level with the current carrier. Written back to TMS dispatch.
+    unattended: It spends money, so policy caps the agent at $500 a shipment. Above that a planner decides.
     params:
       shipment_id: {type: Shipment}
       cost_usd: {type: float, min: 0, max: 5000}
@@ -163,6 +164,7 @@ actions:
       payload: {shipment: "shipment_keys.tms", new_carrier: "to_carrier.scac"}
   notify_customer:
     description: Tell the customer about the delay and the new ETA.
+    unattended: It passes on a delay and an ETA the carrier already gave. It promises no money.
     params:
       shipment_id: {type: Shipment}
       customer_id: {type: Customer}
@@ -178,6 +180,7 @@ actions:
       payload: {account: "customer_keys.crm", shipment: "shipment_keys.tms", message: params.message}
   create_customer_task:
     description: Ask the account team to fix something with the customer, for example confirm an address.
+    unattended: It only asks the account team to do something.
     params:
       shipment_id: {type: Shipment}
       customer_id: {type: Customer}
@@ -193,6 +196,7 @@ actions:
       payload: {account: "customer_keys.crm", task: params.task, shipment: "shipment_keys.tms"}
   add_watch:
     description: Keep watching the shipment; no action yet.
+    unattended: It only leaves a note. Nothing is written to the old systems.
     params:
       shipment_id: {type: Shipment}
       note: {type: str}

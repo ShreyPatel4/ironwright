@@ -126,6 +126,7 @@ functions:
 actions:
   escalate_to_case:
     description: Open an investigation case from the alert. Written to the case management system.
+    unattended: It only opens a case for an investigator. No account is touched.
     params:
       alert_id: {type: Alert}
       typology: {type: str, values: [structuring, pass_through, counterparty_network, other]}

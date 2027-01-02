@@ -22,8 +22,8 @@ make cf-check                   # the platform image under /projects/ironwright/
 ## Site and deploys
 
 - The public home is `coconutlabs.org/projects/ironwright` (house policy: projects live as
-  routes, never subdomains). The hosted product is at `coconutlabs.org/projects/ironwright/app/`:
-  a Vercel rewrite to the `ironwright-platform` Worker and its container (`deploy/cloudflare/`).
+  routes, never subdomains). The hosted product is not deployed yet. It will be at
+  `coconutlabs.org/projects/ironwright/app/`: a Vercel rewrite to the `ironwright-platform` Worker and its container (`deploy/cloudflare/`).
   Keep every link relative and every directory URL ending in a slash, or path serving breaks.
   Next.js strips a trailing slash before it rewrites, so the app also answers without one.
 - `main` deploys production, `staging` deploys a preview behind Cloudflare Access, PRs get previews.
@@ -49,7 +49,8 @@ Set `IRONWRIGHT_DATA` to keep generated data out of the repo (the Makefile does 
   outbox, audit. Policy always runs before validation.
 - **Rules decide, the LLM narrates.** Never let model output pick an action. Narration must cite
   `[ev:<id>]` ids the agent actually gathered; the guardrail rewrites anything else.
-- **Nothing irreversible before `interrupt()`.**
+- **Nothing irreversible before `interrupt()`.** An action an agent may do without a person says why in the
+  pack's `ontology.yaml`, under `unattended`. Paying someone is never one of them.
 - **Default deny.** New actions need an explicit permit in the pack's `policies.yaml`.
 - **Packs are data, the engine is generic.** Industry logic goes in `ironwright/packs/<pack>/`, never
   in engine modules.

@@ -557,7 +557,8 @@ def _profile_delimited(name: str, text: str, delimiter: str, cut: bool, loaded: 
             **({"empty_trailing_columns": list(range(width - dropped + 1, width + 1))} if dropped else {}),
             "header_reason": reason, "rows": len(good), "truncated": truncated, "leader_rows": leader, "trailer_rows": trailer,
             "trailer_by_name": named, "declared_rows": says, "bad_rows": {"count": len(bad), "lines": bad[:_MAX_BAD_LINES]},
-            "_cells": good, "_names": names, "_sources": sources}
+            "_cells": good, "_names": names, "_sources": sources,
+            "_left_out": [c for _, c in body if len(c) != width]}
 
 
 # ------------------------------------------------------------- fixed width
@@ -626,9 +627,28 @@ def _sniff_fixed(lines: list[str]) -> int | None:
     return length if len(_boundaries(records, length)) >= 2 else None
 
 
-def _profile_fixed(name: str, lines: list[str], length: int, cut: bool) -> dict[str, Any]:
+def record_length(lines: list[str]) -> int | None:
+    """The length most records share, or None. A title or a closing note may have its own."""
+    if not lines:
+        return None
+    length, hits = Counter(map(len, lines)).most_common(1)[0]
+    start, end = 0, len(lines)
+    while start < min(_MAX_TRAILER, end) and len(lines[start]) != length:
+        start += 1
+    while end > max(start, len(lines) - _MAX_TRAILER) and len(lines[end - 1]) != length:
+        end -= 1
+    return length if hits >= 2 and hits / (end - start) >= _MIN_FIXED_SHARE else None
+
+
+def _profile_fixed(name: str, lines: list[str], length: int | None, cut: bool,
+                   given: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """`given`: the fields a person set, or a workspace reads this file by. Then I guess none,
+    and the lines need no shared `length`: a short line ends in blanks, as the reader has it."""
+    def odd(line: str) -> bool:
+        return length is not None and len(line) != length
+
     leader = 0
-    while leader < len(lines) and fixed_header_record(lines[leader], length):
+    while leader < len(lines) and fixed_header_record(lines[leader], length or len(lines[leader])):
         if leader >= _MAX_TRAILER:
             break
         leader += 1
@@ -636,18 +656,24 @@ def _profile_fixed(name: str, lines: list[str], length: int, cut: bool) -> dict[
     trailer = named = 0
     declared = None
     if not cut:
-        while body and trailer < _MAX_TRAILER and fixed_trailer_record(body[-1][1], length):
+        while body and trailer < _MAX_TRAILER and fixed_trailer_record(body[-1][1], length or len(body[-1][1])):
             named += bool(_RECORD_TRAILER.match(body[-1][1]))
             declared = declared if declared is not None else declared_rows([body[-1][1]])
             body = body[:-1]
             trailer += 1
-    bad = [n for n, ln in body if len(ln) != length]
-    records = [ln for _, ln in body if len(ln) == length]
+    bad = [n for n, ln in body if odd(ln)]
+    records = [ln for _, ln in body if not odd(ln)]
 
     header, conf, reason = False, 0.7, "Mainframe records usually carry no names, so fields are numbered."
-    fields = _boundaries(records, length)
+    def cut_into(rows: list[str]) -> list[dict[str, Any]]:
+        if given is None:
+            return _boundaries(rows, length)
+        return [{"name": f["name"], "start": f["start"], "width": f["width"], "boundary": "given", "confidence": 1.0}
+                for f in given]
+
+    fields = cut_into(records)
     if len(records) > 2:
-        below = _boundaries(records[1:], length)
+        below = cut_into(records[1:])
         first = [records[0][f["start"]:f["start"] + f["width"]] for f in below]
         rest = [[ln[f["start"]:f["start"] + f["width"]] for f in below] for ln in records[1:_SNIFF_LINES]]
         is_header, h_conf, h_reason = _is_header(first, rest)
@@ -658,6 +684,8 @@ def _profile_fixed(name: str, lines: list[str], length: int, cut: bool) -> dict[
     truncated = cut or len(data) > MAX_ROWS
     data = data[:MAX_ROWS]
     names, sources = _column_names(head_cells, header, len(fields))
+    if given is not None:
+        names = sources = [f["name"] for f in fields]
     for f, n in zip(fields, names):
         f["name"] = n
     cells = [[ln[f["start"]:f["start"] + f["width"]] for f in fields] for ln in data]
@@ -665,7 +693,8 @@ def _profile_fixed(name: str, lines: list[str], length: int, cut: bool) -> dict[
             "header_reason": reason, "rows": len(data), "truncated": truncated, "leader_rows": leader,
             "trailer_rows": trailer, "trailer_by_name": named, "declared_rows": declared,
             "bad_rows": {"count": len(bad), "lines": bad[:_MAX_BAD_LINES]},
-            "_cells": cells, "_names": names, "_sources": sources}
+            "_cells": cells, "_names": names, "_sources": sources,
+            "_left_out": [[ln[f["start"]:f["start"] + f["width"]] for f in fields] for _, ln in body if odd(ln)]}
 
 
 # ------------------------------------------------------------------- files
@@ -688,7 +717,8 @@ def _candidate_keys(columns: list[dict[str, Any]], rows: int, truncated: bool) -
     return sorted(found, key=lambda k: -k["confidence"])
 
 
-def _profile_file(name: str, raw: bytes, loaded: bool = False) -> tuple[dict[str, Any], dict[str, tuple[int, set[str]]]]:
+def _profile_file(name: str, raw: bytes, loaded: bool = False,
+                  given: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, tuple[int, set[str]]]]:
     cut = len(raw) > MAX_BYTES
     text, encoding, enc_conf, enc_reason = _decode(raw[:MAX_BYTES], cut)
     if cut:  # the last line is whole only by luck
@@ -696,8 +726,13 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False) -> tuple[dict[str
     # Not str.splitlines: that also breaks on form feeds and other characters
     # a mainframe record can legally hold.
     lines = [ln for ln in _LINE_END.split(text) if ln.strip()]
-    sniffed = _sniff_delimiter(text)
-    if sniffed:
+    sniffed = None if given else _sniff_delimiter(text)
+    if given:
+        # With no usual length the blanks were trimmed at the end of each line, and the run reads those lines.
+        out = _profile_fixed(name, lines, record_length(lines), cut, given) if lines else None
+        fmt_conf = 1.0
+        fmt_reason = "Its fields were set by hand or by the workspace, so I did not guess them."
+    elif sniffed:
         d, share = sniffed
         out = _profile_delimited(name, text, d, cut, loaded)
         fmt_conf = round(min(0.95, share), 4)
@@ -717,6 +752,7 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False) -> tuple[dict[str
     if "error" in out:
         return {"name": name, "error": out["error"]}, {}
     cells, names, sources = out.pop("_cells"), out.pop("_names"), out.pop("_sources")
+    left_out = out.pop("_left_out")  # records of another shape: not profiled, and the run still loads them
     columns, values = [], {}
     better = _readable_names(names, sources)
     for i, (n, s) in enumerate(zip(names, sources)):
@@ -728,7 +764,15 @@ def _profile_file(name: str, raw: bytes, loaded: bool = False) -> tuple[dict[str
     out["layout"]["encoding"] = encoding
     return ({"name": name, "source": snake(fold(name.rsplit(".", 1)[0]), "source"), "format_confidence": fmt_conf, "format_reason": fmt_reason, "encoding_confidence": enc_conf,
              "encoding_reason": enc_reason, **out, "columns": columns,
-             "candidate_keys": _candidate_keys(columns, out["rows"], out["truncated"])}, values)
+             "candidate_keys": [k for k in _candidate_keys(columns, out["rows"], out["truncated"])
+                                if not left_out or _holds(k["column"], names, cells, left_out)]}, values)
+
+
+def _holds(column: str, names: list[str], cells: list[list[str]], left_out: list[list[str]]) -> bool:
+    """Is this key still one with the rows the profile left out? Silver keeps one row per key."""
+    i = names.index(column)
+    seen = [r[i].strip() if i < len(r) else "" for r in cells + left_out]  # a short record is not padded: it can be wide
+    return "" not in seen and len(set(seen)) == len(seen)
 
 
 # ------------------------------------------------------------------- joins
@@ -801,10 +845,11 @@ def _join(lf: dict[str, Any], a: dict[str, Any], a_vals: tuple[int, set[str]],
 
 
 def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]],
-                  loaded: bool = False) -> dict[str, Any]:
+                  loaded: bool = False, layouts: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """The pure core: names and bytes in, a profile out. No ids, paths or clocks,
     so a golden can pin it. Bytes may be a callable, so skipped files are never read.
-    `loaded`: a workspace reads these files already, so one line of text is a row of data."""
+    `loaded`: a workspace reads these files already, so one line of text is a row of data.
+    `layouts`: {file: fields} for the fixed width files whose fields are known."""
     out: list[dict[str, Any]] = []
     values: dict[str, dict[str, tuple[int, set[str]]]] = {}
     skipped: list[str] = []
@@ -814,7 +859,7 @@ def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]],
             continue
         data = raw() if callable(raw) else raw
         try:
-            f, vals = _profile_file(name, data, loaded)
+            f, vals = _profile_file(name, data, loaded, (layouts or {}).get(name))
         except csv.Error:
             f, vals = {"name": name, "error": "A field is over the CSV parser limit, or quoting never closes."}, {}
         except UnicodeDecodeError:
@@ -824,7 +869,8 @@ def profile_files(files: Iterable[tuple[str, bytes | Callable[[], bytes]]],
     return {"files": out, "candidate_joins": _candidate_joins(out, values), "skipped": skipped}
 
 
-def profile(org_id: str, upload_id: str, log: Callable[[str], Any]) -> dict[str, Any]:
+def profile(org_id: str, upload_id: str, log: Callable[[str], Any],
+            layouts: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """The job handler. Writes profile.json, proposal.json and workspace.yaml beside
     the upload. The raw files stay read only, and upload names cannot collide with
     these, because .json and .yaml are not allowed extensions."""
@@ -839,8 +885,14 @@ def profile(org_id: str, upload_id: str, log: Callable[[str], Any]) -> dict[str,
 
     names = [f["name"] for f in manifest["files"]]
     log(f"profiling {len(names)} files")
-    result = profile_files((n, reader(n)) for n in names)
+    result = profile_files(((n, reader(n)) for n in names), layouts=layouts)
     proposal = propose(result, upload_id)
+    proposal["layouts"] = layouts or {}  # a second edit has to carry the first one along
+    from .layouts import cuttable
+    # A .csv I could split is what it says it is. A .dat or a .txt can hold a comma by chance.
+    proposal["by_position"] = [f["name"] for f in result["files"] if "error" not in f
+                               and (f["format"] == "fixed_width" or len(f["columns"]) == 1 or not f["name"].lower().endswith((".csv", ".tsv")))
+                               and cuttable(org_id, upload_id, f["name"])]
     # Here and not at the top of the file: the drafter reads this module's rules.
     from .silver_draft import draft, read_from_folder
     proposal["silver"] = draft(result, proposal["workspace"], read_from_folder(d))

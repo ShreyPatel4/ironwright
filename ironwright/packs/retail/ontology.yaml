@@ -144,6 +144,7 @@ functions:
 actions:
   create_replenishment_order:
     description: Order more stock for an item in a store. Written back to the mainframe order queue.
+    unattended: A normal stock order. Policy caps the agent at 200 units.
     params:
       item_id: {type: Item}
       store_id: {type: Store}
@@ -183,6 +184,7 @@ actions:
       payload: {upc: "item.gtin", store: "store_keys.mainframe", facings: params.new_facings}
   flag_compliance_gap:
     description: Item is in stock but not selling, likely not on the shelf. Creates a store task.
+    unattended: It only asks the store to look at a shelf.
     params:
       item_id: {type: Item}
       store_id: {type: Store}
@@ -205,6 +207,7 @@ actions:
       - {object: item_id, set: {status: "'D'"}}
   flag_for_review:
     description: Hand the decision to a category manager with the evidence attached.
+    unattended: It only asks a category manager to decide.
     params:
       item_id: {type: Item}
       store_id: {type: Store}
